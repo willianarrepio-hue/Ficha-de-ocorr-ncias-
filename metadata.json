@@ -1,0 +1,6 @@
+{
+  "name": "EduGestor IA",
+  "description": "Assistente inteligente para gestão pedagógica, prontuários de estudantes, e apoio ao professor com a IA do Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

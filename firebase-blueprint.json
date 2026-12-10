@@ -1,0 +1,212 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated user RBAC mapping keyed by Firebase Auth UID",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 150 },
+        "role": { "type": "string", "enum": ["professor", "coordenador", "diretor", "vice-diretor", "admin-geral", "super-admin"] },
+        "status": { "type": "string", "enum": ["approved", "pending", "rejected", "revoked"] },
+        "teacherId": { "type": "string", "maxLength": 128 },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "turmas": { "type": "array" },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "teacherId", "schoolName", "turmas", "serverCreatedAt", "serverUpdatedAt"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Student record with RA, class, metrics, and immutable timeline events",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ra": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 150 },
+        "turma": { "type": "string", "maxLength": 50 },
+        "birthDate": { "type": "string", "maxLength": 32 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "responsibles": { "type": "array" },
+        "specialNeeds": { "type": "string", "maxLength": 500 },
+        "aeeProfile": { "type": "object", "description": "Structured AEE/PEI and essential health care profile (no medical diagnostics)" },
+        "generalObservations": { "type": "string", "maxLength": 2000 },
+        "administrativeNotes": { "type": "string", "maxLength": 2000 },
+        "attendanceRate": { "type": "number" },
+        "platformStatus": { "type": "string", "enum": ["sim", "nao", "parcial"] },
+        "pendingPlatforms": { "type": "array" },
+        "platformStatusUpdatedAt": { "type": "string", "maxLength": 64 },
+        "platformStatusUpdatedBy": { "type": "string", "maxLength": 150 },
+        "metrics": { "type": "object" },
+        "timeline": { "type": "array" },
+        "status": { "type": "string", "enum": ["active", "archived", "transferred_school"] },
+        "archivedAt": { "type": "string", "maxLength": 64 },
+        "archivedReason": { "type": "string", "maxLength": 500 },
+        "destinationSchool": { "type": "string", "maxLength": 200 },
+        "transferHistory": { "type": "array" },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "callNumber": { "type": "number" },
+        "microsoftEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "googleEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "sedSituation": { "type": "string", "maxLength": 80 },
+        "authorizedEmails": { "type": "array" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ra", "name", "turma", "responsibles", "metrics", "attendanceRate", "timeline", "authorizedEmails", "ownerUid", "serverCreatedAt", "serverUpdatedAt"]
+    },
+    "Teacher": {
+      "title": "Teacher",
+      "description": "Educator and administrative staff profiles with PII isolation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 150 },
+        "role": { "type": "string", "enum": ["professor", "coordenador", "diretor", "vice-diretor", "admin-geral", "super-admin"] },
+        "school": { "type": "object" },
+        "disciplines": { "type": "array" },
+        "turmas": { "type": "array" },
+        "schedules": { "type": "string", "maxLength": 300 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "cpf": { "type": "string", "maxLength": 20 },
+        "matricula": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["approved", "pending", "rejected", "revoked"] },
+        "revokedAt": { "type": "string", "maxLength": 64 },
+        "revokedBy": { "type": "string", "maxLength": 150 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "adminEmails": { "type": "array" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "role", "school", "disciplines", "turmas", "email", "status", "adminEmails", "ownerUid", "serverCreatedAt", "serverUpdatedAt"]
+    },
+    "Turma": {
+      "title": "Turma",
+      "description": "School classes with assigned teachers and curriculum disciplines",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 50 },
+        "year": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["active", "archived"] },
+        "teachers": { "type": "array" },
+        "disciplines": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "authorizedEmails": { "type": "array" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "year", "status", "teachers", "disciplines", "createdAt", "authorizedEmails", "ownerUid", "serverCreatedAt", "serverUpdatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable append-only audit logs for pedagogical and security traceability",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "action": { "type": "string", "maxLength": 80 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 150 },
+        "userRole": { "type": "string", "maxLength": 50 },
+        "details": { "type": "string", "maxLength": 2000 },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "userUid": { "type": "string", "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 254 },
+        "adminEmails": { "type": "array" },
+        "serverCreatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "timestamp", "action", "userId", "userName", "userRole", "details", "schoolName", "userUid", "adminEmails", "serverCreatedAt"]
+    },
+    "ClassObservation": {
+      "title": "ClassObservation",
+      "description": "Collective classroom observations linked to turmas and student cohorts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 150 },
+        "createdById": { "type": "string", "maxLength": 128 },
+        "discipline": { "type": "string", "maxLength": 120 },
+        "turma": { "type": "string", "maxLength": 50 },
+        "bimestre": { "type": "string", "maxLength": 50 },
+        "aula": { "type": "string", "maxLength": 300 },
+        "text": { "type": "string", "maxLength": 4000 },
+        "attachments": { "type": "array" },
+        "mediaRefs": { "type": "array" },
+        "desenvolvimentoAula": { "type": "string", "maxLength": 4000 },
+        "pontosFortes": { "type": "array" },
+        "pontosAtencao": { "type": "array" },
+        "pontosCriticos": { "type": "array" },
+        "estrategiasAplicadas": { "type": "array" },
+        "resultadoObtido": { "type": "string", "maxLength": 120 },
+        "associatedStudentIds": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "authorizedEmails": { "type": "array" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "date", "createdBy", "createdById", "discipline", "turma", "bimestre", "text", "desenvolvimentoAula", "pontosFortes", "pontosAtencao", "pontosCriticos", "estrategiasAplicadas", "resultadoObtido", "associatedStudentIds", "createdAt", "authorizedEmails", "ownerUid", "serverCreatedAt", "serverUpdatedAt"]
+    },
+    "PlatformGoalConfig": {
+      "title": "PlatformGoalConfig",
+      "description": "Scoped educational platform targets and traffic-light thresholds by school, grade, or class",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scopeType": { "type": "string", "enum": ["escola", "serie", "turma", "general"] },
+        "scopeValue": { "type": "string", "maxLength": 200 },
+        "anoLetivo": { "type": "string", "maxLength": 16 },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "indicators": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 150 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "scopeType", "scopeValue", "anoLetivo", "schoolName", "indicators", "ownerUid", "serverCreatedAt", "serverUpdatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "RBAC identity mapping keyed by Firebase Auth UID"
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Collection of student dossiers with historical timeline custody"
+    },
+    "/teachers/{teacherId}": {
+      "schema": { "$ref": "#/entities/Teacher" },
+      "description": "Collection of educator and management profiles"
+    },
+    "/turmas/{turmaId}": {
+      "schema": { "$ref": "#/entities/Turma" },
+      "description": "Collection of school classes and assigned teachers"
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only immutable system audit trail"
+    },
+    "/classObservations/{obsId}": {
+      "schema": { "$ref": "#/entities/ClassObservation" },
+      "description": "Collective classroom observations synced across authorized teachers and management"
+    },
+    "/platformGoals/{goalId}": {
+      "schema": { "$ref": "#/entities/PlatformGoalConfig" },
+      "description": "Educational platform targets and traffic-light limits synced for school offline availability"
+    }
+  }
+}

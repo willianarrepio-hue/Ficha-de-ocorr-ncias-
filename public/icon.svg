@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="grad1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#3b82f6;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#1d4ed8;stop-opacity:1" />
+    </linearGradient>
+    <linearGradient id="grad2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#38bdf8;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#6366f1;stop-opacity:1" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="128" fill="url(#grad1)" />
+  <!-- Graduation Cap & Shield Emblem -->
+  <path d="M256 110 L416 190 L256 270 L96 190 Z" fill="#ffffff" />
+  <path d="M416 190 L416 290" stroke="#f8fafc" stroke-width="14" stroke-linecap="round" />
+  <circle cx="416" cy="305" r="16" fill="#facc15" />
+  <!-- Open Book Base -->
+  <path d="M140 280 C180 270 230 285 256 310 C282 285 332 270 372 280 L372 380 C332 370 282 385 256 410 C230 385 180 370 140 380 Z" fill="#f1f5f9" opacity="0.95" />
+  <path d="M256 310 L256 410" stroke="#2563eb" stroke-width="6" stroke-linecap="round" />
+  <!-- Sparkle AI Star -->
+  <path d="M256 160 Q256 190 286 190 Q256 190 256 220 Q256 190 226 190 Q256 190 256 160 Z" fill="#facc15" />
+</svg>

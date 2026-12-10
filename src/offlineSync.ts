@@ -1,0 +1,763 @@
+import {
+  saveStudentToFirestore,
+  deleteStudentFromFirestore,
+  batchSyncStudents,
+  saveTeacherToFirestore,
+  deleteTeacherFromFirestore,
+  batchSyncTeachers,
+  saveTurmaToFirestore,
+  batchSyncTurmas,
+  saveAuditLogToFirestore,
+  saveClassObservationToFirestore,
+  deleteClassObservationFromFirestore,
+  savePlatformGoalToFirestore,
+  batchSyncPlatformGoals,
+  fetchStudentFromServer,
+  getKnownRemoteStudentUpdatedAt,
+  isFirebaseReadyForSync,
+} from './firebase';
+import { isNetworkOnline, NETWORK_STATUS_EVENT } from './hooks/useOnlineStatus';
+import {
+  Student,
+  Teacher,
+  TurmaData,
+  AuditLog,
+  ClassObservation,
+  ScopedGoalConfigDoc,
+  SyncConflict,
+  SyncConflictFieldDiff,
+  TimelineEvent,
+} from './types';
+import { safeSetLocalStorageJson } from './utils/offlineDataVault';
+
+export interface StudentBaseMeta {
+  baseUpdatedAt?: string;
+  baseSnapshot?: Record<string, any>;
+}
+
+export interface OfflineOperation {
+  id: string;
+  type:
+    | 'save_student'
+    | 'delete_student'
+    | 'batch_sync'
+    | 'save_teacher'
+    | 'delete_teacher'
+    | 'batch_sync_teachers'
+    | 'save_turma'
+    | 'batch_sync_turmas'
+    | 'save_audit_log'
+    | 'save_class_observation'
+    | 'delete_class_observation'
+    | 'save_platform_goal'
+    | 'batch_sync_goals';
+  payload: any;
+  timestamp: string;
+  description: string;
+  baseUpdatedAt?: string;
+  baseSnapshot?: Record<string, any>;
+  studentBaseMap?: Record<string, StudentBaseMeta>;
+  localUpdatedBy?: string;
+}
+
+const STORAGE_KEY = 'edugestor_offline_queue';
+const CONFLICTS_KEY = 'edugestor_sync_conflicts';
+let isFlushing = false;
+
+function emitQueueEvent(eventName: string, detail: any): void {
+  if (typeof window === 'undefined') return;
+  setTimeout(() => {
+    window.dispatchEvent(new CustomEvent(eventName, { detail }));
+  }, 0);
+}
+
+export function extractStudentScalarSnapshot(s: Student): Record<string, any> {
+  return {
+    turma: s.turma,
+    status: s.status || 'active',
+    attendanceRate: s.attendanceRate,
+    sedSituation: s.sedSituation || '',
+    generalObservations: s.generalObservations || '',
+    administrativeNotes: s.administrativeNotes || '',
+    specialNeeds: s.specialNeeds || '',
+    aeeProfile: s.aeeProfile || null,
+    platformStatus: s.platformStatus || '',
+    callNumber: s.callNumber ?? null,
+    microsoftEmail: s.microsoftEmail || '',
+    googleEmail: s.googleEmail || '',
+  };
+}
+
+function stableStringify(val: any): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val !== 'object') return String(val);
+  if (Array.isArray(val)) return JSON.stringify(val);
+  const sorted: Record<string, any> = {};
+  for (const k of Object.keys(val).sort()) {
+    if (val[k] !== undefined && val[k] !== '') sorted[k] = val[k];
+  }
+  return JSON.stringify(sorted);
+}
+
+function formatFieldValue(val: any): string {
+  if (val === null || val === undefined || val === '') return '—';
+  if (typeof val === 'object') {
+    const parts: string[] = [];
+    if (val.hasPei) parts.push('PEI Ativo');
+    if (val.learningProfile) parts.push(`Perfil: ${val.learningProfile}`);
+    if (val.adaptations) parts.push(`Adaptações: ${val.adaptations}`);
+    if (val.allergies) parts.push(`Alergias: ${val.allergies}`);
+    if (val.medications) parts.push(`Medicação: ${val.medications}`);
+    if (val.emergencyContact) parts.push(`Emergência: ${val.emergencyContact}`);
+    return parts.length > 0 ? parts.join(' | ') : '—';
+  }
+  return String(val);
+}
+
+const COMPARED_STUDENT_FIELDS: { key: keyof Student; label: string }[] = [
+  { key: 'turma', label: 'Turma' },
+  { key: 'status', label: 'Situação da Matrícula' },
+  { key: 'sedSituation', label: 'Situação SED' },
+  { key: 'attendanceRate', label: 'Frequência (%)' },
+  { key: 'generalObservations', label: 'Observações Gerais' },
+  { key: 'administrativeNotes', label: 'Notas Administrativas' },
+  { key: 'specialNeeds', label: 'Necessidades Específicas' },
+  { key: 'aeeProfile', label: 'Perfil AEE / PEI / Cuidados' },
+  { key: 'platformStatus', label: 'Status nas Plataformas' },
+  { key: 'callNumber', label: 'Número da Chamada' },
+];
+
+export function computeStudentConflictDiffs(
+  localStudent: Student,
+  remoteStudent: Student,
+  baseSnapshot?: Record<string, any>
+): SyncConflictFieldDiff[] {
+  const diffs: SyncConflictFieldDiff[] = [];
+
+  for (const { key, label } of COMPARED_STUDENT_FIELDS) {
+    const localVal = localStudent[key];
+    const remoteVal = remoteStudent[key];
+    if (stableStringify(localVal) === stableStringify(remoteVal)) continue;
+
+    // If we have a baseSnapshot, ignore fields that local did NOT modify from base
+    if (baseSnapshot && key in baseSnapshot) {
+      const baseVal = baseSnapshot[key];
+      const localChangedFromBase = stableStringify(localVal) !== stableStringify(baseVal);
+      if (!localChangedFromBase) continue;
+    }
+
+    diffs.push({
+      field: String(key),
+      label,
+      localValue: formatFieldValue(localVal),
+      remoteValue: formatFieldValue(remoteVal),
+    });
+  }
+
+  // Also check if the exact same timeline event ID was edited differently on both sides
+  const remoteTimelineMap = new Map<string, TimelineEvent>();
+  for (const ev of remoteStudent.timeline || []) {
+    if (ev?.id) remoteTimelineMap.set(ev.id, ev);
+  }
+  for (const localEv of localStudent.timeline || []) {
+    if (!localEv?.id) continue;
+    const remEv = remoteTimelineMap.get(localEv.id);
+    if (remEv && (remEv.text !== localEv.text || remEv.category !== localEv.category)) {
+      diffs.push({
+        field: `timeline:${localEv.id}`,
+        label: `Registro (${localEv.date})`,
+        localValue: localEv.text,
+        remoteValue: remEv.text,
+      });
+    }
+  }
+
+  return diffs;
+}
+
+export function mergeStudentNonConflicting(
+  localStudent: Student,
+  remoteStudent: Student,
+  baseSnapshot?: Record<string, any>
+): Student {
+  // Preserve remote scalar fields unless local explicitly changed them relative to baseSnapshot
+  const merged: Student = { ...remoteStudent };
+  for (const { key } of COMPARED_STUDENT_FIELDS) {
+    const localVal = localStudent[key];
+    if (baseSnapshot && key in baseSnapshot) {
+      if (stableStringify(localVal) !== stableStringify(baseSnapshot[key])) {
+        (merged as any)[key] = localVal;
+      }
+    } else if (localVal !== undefined && remoteStudent[key] === undefined) {
+      (merged as any)[key] = localVal;
+    }
+  }
+
+  // Union timeline events without discarding remote or local additions
+  const tMap = new Map<string, TimelineEvent>();
+  for (const ev of remoteStudent.timeline || []) {
+    if (ev?.id) tMap.set(ev.id, ev);
+  }
+  for (const ev of localStudent.timeline || []) {
+    if (!ev?.id) continue;
+    const existing = tMap.get(ev.id);
+    if (!existing || (ev.versionNumber || 1) >= (existing.versionNumber || 1)) {
+      tMap.set(ev.id, ev);
+    }
+  }
+  merged.timeline = Array.from(tMap.values()).sort(
+    (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+  );
+  merged.updatedAt = new Date().toISOString();
+  return merged;
+}
+
+/**
+ * Sync Conflicts Storage Helpers
+ */
+export function getSyncConflicts(): SyncConflict[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(CONFLICTS_KEY);
+    return raw ? (JSON.parse(raw) as SyncConflict[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function getSyncConflictsCount(): number {
+  return getSyncConflicts().length;
+}
+
+export function upsertSyncConflict(conflict: SyncConflict): SyncConflict[] {
+  if (typeof window === 'undefined') return [];
+  const current = getSyncConflicts().filter(
+    (c) => !(c.entityType === conflict.entityType && c.entityId === conflict.entityId)
+  );
+  const next = [conflict, ...current].slice(0, 50);
+  safeSetLocalStorageJson(CONFLICTS_KEY, next);
+  emitQueueEvent('edugestor_sync_conflicts_changed', next.length);
+  return next;
+}
+
+export function dismissSyncConflict(conflictId: string): SyncConflict[] {
+  if (typeof window === 'undefined') return [];
+  const next = getSyncConflicts().filter((c) => c.id !== conflictId);
+  if (next.length === 0) {
+    localStorage.removeItem(CONFLICTS_KEY);
+  } else {
+    safeSetLocalStorageJson(CONFLICTS_KEY, next);
+  }
+  emitQueueEvent('edugestor_sync_conflicts_changed', next.length);
+  return next;
+}
+
+export async function resolveStudentSyncConflict(
+  conflictId: string,
+  resolution: 'local' | 'remote' | 'merge',
+  currentUserName = 'Educador'
+): Promise<{ ok: boolean; resolvedStudent?: Student; error?: string }> {
+  const conflicts = getSyncConflicts();
+  const conflict = conflicts.find((c) => c.id === conflictId);
+  if (!conflict || conflict.entityType !== 'student') {
+    return { ok: false, error: 'Conflito não encontrado.' };
+  }
+
+  const localStudent = conflict.localData as Student;
+  const remoteStudent = conflict.remoteData as Student | undefined;
+
+  if (resolution === 'remote' && remoteStudent) {
+    // Union brand-new local timeline events with remote record so observations aren't lost
+    const remoteIds = new Set((remoteStudent.timeline || []).map((e) => e.id));
+    const localAdditions = (localStudent.timeline || []).filter((e) => e?.id && !remoteIds.has(e.id));
+    const finalStudent: Student = {
+      ...remoteStudent,
+      timeline: [...localAdditions, ...(remoteStudent.timeline || [])].sort(
+        (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+      ),
+    };
+    if (localAdditions.length > 0 && isFirebaseReadyForSync()) {
+      try {
+        await saveStudentToFirestore(finalStudent);
+      } catch (err: any) {
+        return { ok: false, error: err?.message || 'Erro ao enviar histórico mesclado.' };
+      }
+    }
+    dismissSyncConflict(conflictId);
+    return { ok: true, resolvedStudent: finalStudent };
+  }
+
+  let studentToSave: Student = {
+    ...localStudent,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (resolution === 'merge' && remoteStudent) {
+    const mergeText = (remoteTxt?: string, localTxt?: string) => {
+      const r = (remoteTxt || '').trim();
+      const l = (localTxt || '').trim();
+      if (!r) return l;
+      if (!l || r === l) return r;
+      return `${r}\n---\n[Mesclado offline por ${currentUserName}]: ${l}`.slice(0, 2000);
+    };
+
+    const tMap = new Map<string, TimelineEvent>();
+    for (const ev of remoteStudent.timeline || []) {
+      if (ev?.id) tMap.set(ev.id, ev);
+    }
+    for (const ev of localStudent.timeline || []) {
+      if (!ev?.id) continue;
+      const existing = tMap.get(ev.id);
+      if (!existing) {
+        tMap.set(ev.id, ev);
+      } else if (existing.text !== ev.text) {
+        tMap.set(ev.id, {
+          ...existing,
+          text: mergeText(existing.text, ev.text),
+          updatedAt: new Date().toISOString(),
+          updatedBy: currentUserName,
+          versionNumber: (existing.versionNumber || 1) + 1,
+        });
+      }
+    }
+
+    studentToSave = {
+      ...remoteStudent,
+      ...localStudent,
+      generalObservations: mergeText(remoteStudent.generalObservations, localStudent.generalObservations),
+      administrativeNotes: mergeText(remoteStudent.administrativeNotes, localStudent.administrativeNotes),
+      specialNeeds: mergeText(remoteStudent.specialNeeds, localStudent.specialNeeds),
+      aeeProfile: {
+        ...(remoteStudent.aeeProfile || {}),
+        ...(localStudent.aeeProfile || {}),
+      },
+      timeline: Array.from(tMap.values()).sort(
+        (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  try {
+    if (isFirebaseReadyForSync()) {
+      await saveStudentToFirestore(studentToSave);
+    }
+    dismissSyncConflict(conflictId);
+    return { ok: true, resolvedStudent: studentToSave };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Erro ao aplicar resolução na nuvem.' };
+  }
+}
+
+/**
+ * Get all queued operations
+ */
+export function getOfflineQueue(): OfflineOperation[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Get count of pending operations
+ */
+export function getOfflineQueueCount(): number {
+  return getOfflineQueue().length;
+}
+
+/**
+ * IDs of students currently queued offline or awaiting conflict resolution
+ */
+export function getProtectedLocalStudentIds(): Set<string> {
+  const ids = new Set<string>();
+  for (const op of getOfflineQueue()) {
+    if (op.type === 'save_student' && op.payload?.id) ids.add(op.payload.id);
+    if (op.type === 'batch_sync' && Array.isArray(op.payload)) {
+      for (const s of op.payload) if (s?.id) ids.add(s.id);
+    }
+  }
+  for (const c of getSyncConflicts()) {
+    if (c.entityType === 'student' && c.entityId) ids.add(c.entityId);
+  }
+  return ids;
+}
+
+/**
+ * Enqueue an operation when offline or awaiting Firebase Auth session
+ */
+export function enqueueOfflineOperation(
+  type: OfflineOperation['type'],
+  payload: any,
+  description: string,
+  options?: {
+    baseUpdatedAt?: string;
+    baseSnapshot?: Record<string, any>;
+    studentBaseMap?: Record<string, StudentBaseMeta>;
+    localUpdatedBy?: string;
+  }
+): OfflineOperation[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const current = getOfflineQueue();
+    let next: OfflineOperation[];
+    let preservedStudentBaseMap: Record<string, StudentBaseMeta> = { ...(options?.studentBaseMap || {}) };
+    let preservedBaseUpdatedAt = options?.baseUpdatedAt;
+    let preservedBaseSnapshot = options?.baseSnapshot;
+
+    if (
+      (type === 'save_student' ||
+        type === 'save_teacher' ||
+        type === 'save_turma' ||
+        type === 'save_class_observation' ||
+        type === 'save_platform_goal') &&
+      payload?.id
+    ) {
+      const prevOp = current.find((op) => op.type === type && op.payload?.id === payload.id);
+      if (prevOp) {
+        preservedBaseUpdatedAt = prevOp.baseUpdatedAt || preservedBaseUpdatedAt;
+        preservedBaseSnapshot = prevOp.baseSnapshot || preservedBaseSnapshot;
+      }
+      if (type === 'save_student' && !preservedBaseUpdatedAt) {
+        preservedBaseUpdatedAt = getKnownRemoteStudentUpdatedAt(payload.id) || payload.updatedAt;
+      }
+      next = current.filter((op) => !(op.type === type && op.payload?.id === payload.id));
+    } else if (type === 'save_audit_log' && payload?.id) {
+      next = current.filter((op) => !(op.type === 'save_audit_log' && op.payload?.id === payload.id));
+    } else if (type === 'batch_sync' && Array.isArray(payload)) {
+      const incomingIds = new Set(payload.map((item: any) => item?.id).filter(Boolean));
+      next = current
+        .map((op) => {
+          if (op.type === 'batch_sync' && Array.isArray(op.payload)) {
+            if (op.studentBaseMap) {
+              for (const [sid, meta] of Object.entries(op.studentBaseMap)) {
+                if (incomingIds.has(sid) && !preservedStudentBaseMap[sid]) {
+                  preservedStudentBaseMap[sid] = meta;
+                }
+              }
+            }
+            return {
+              ...op,
+              payload: op.payload.filter((item: any) => !incomingIds.has(item?.id)),
+            };
+          }
+          return op;
+        })
+        .filter((op) => !(op.type === 'batch_sync' && Array.isArray(op.payload) && op.payload.length === 0));
+
+      for (const item of payload) {
+        if (item?.id && !preservedStudentBaseMap[item.id]) {
+          preservedStudentBaseMap[item.id] = {
+            baseUpdatedAt: getKnownRemoteStudentUpdatedAt(item.id) || item.updatedAt,
+          };
+        }
+      }
+    } else {
+      next = [...current];
+    }
+
+    const newOp: OfflineOperation = {
+      id: 'op_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+      type,
+      payload,
+      timestamp: new Date().toISOString(),
+      description,
+      baseUpdatedAt: preservedBaseUpdatedAt,
+      baseSnapshot: preservedBaseSnapshot,
+      studentBaseMap: Object.keys(preservedStudentBaseMap).length > 0 ? preservedStudentBaseMap : undefined,
+      localUpdatedBy: options?.localUpdatedBy,
+    };
+
+    next.push(newOp);
+    if (next.length > 250) {
+      next = next.slice(next.length - 250);
+    }
+
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    emitQueueEvent('edugestor_offline_queue_changed', next.length);
+    return next;
+  } catch (err) {
+    console.warn('Erro ao enfileirar operação offline:', err);
+    return [];
+  }
+}
+
+/**
+ * Clear the offline queue
+ */
+export function clearOfflineQueue(): void {
+  if (typeof window === 'undefined') return;
+  localStorage.removeItem(STORAGE_KEY);
+  emitQueueEvent('edugestor_offline_queue_changed', 0);
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  const code = String((err as any)?.code || '').toLowerCase();
+  return code.includes('permission-denied') || msg.includes('permission') || msg.includes('insufficient permissions');
+}
+
+async function processStudentWithConflictCheck(
+  student: Student,
+  baseMeta: StudentBaseMeta | undefined,
+  opTimestamp: string
+): Promise<{ synced: boolean; conflict?: SyncConflict }> {
+  const baseUpdatedAt = baseMeta?.baseUpdatedAt;
+  const remoteStudent = await fetchStudentFromServer(student.id).catch(() => null);
+
+  if (remoteStudent && baseUpdatedAt && remoteStudent.updatedAt && remoteStudent.updatedAt !== baseUpdatedAt) {
+    const remoteTime = new Date(remoteStudent.updatedAt).getTime();
+    const baseTime = new Date(baseUpdatedAt).getTime();
+    if (!Number.isNaN(remoteTime) && !Number.isNaN(baseTime) && remoteTime > baseTime) {
+      const diffs = computeStudentConflictDiffs(student, remoteStudent, baseMeta?.baseSnapshot);
+      if (diffs.length > 0) {
+        const conflict: SyncConflict = {
+          id: `conflict_student_${student.id}`,
+          entityType: 'student',
+          entityId: student.id,
+          entityLabel: `${student.name} (${student.turma})`,
+          reason: 'version_mismatch',
+          detectedAt: new Date().toISOString(),
+          baseUpdatedAt,
+          remoteUpdatedAt: remoteStudent.updatedAt,
+          remoteUpdatedBy: remoteStudent.platformStatusUpdatedBy || 'Outro usuário na nuvem',
+          localTimestamp: opTimestamp,
+          localData: student,
+          remoteData: remoteStudent,
+          diffs,
+        };
+        return { synced: false, conflict };
+      }
+
+      // No scalar conflict: safely merge non-conflicting timeline & fields
+      const merged = mergeStudentNonConflicting(student, remoteStudent, baseMeta?.baseSnapshot);
+      await saveStudentToFirestore(merged);
+      return { synced: true };
+    }
+  }
+
+  await saveStudentToFirestore(student);
+  return { synced: true };
+}
+
+/**
+ * Flushes all pending operations to Firebase Firestore when authenticated and online,
+ * detecting version conflicts BEFORE overwriting remote records.
+ */
+export async function flushOfflineQueue(): Promise<{
+  success: boolean;
+  processed: number;
+  errors: number;
+  conflictsDetected: number;
+}> {
+  const queue = getOfflineQueue();
+  if (queue.length === 0) {
+    return { success: true, processed: 0, errors: 0, conflictsDetected: 0 };
+  }
+
+  if (!isNetworkOnline() || !isFirebaseReadyForSync()) {
+    return { success: false, processed: 0, errors: 0, conflictsDetected: 0 };
+  }
+
+  if (isFlushing) {
+    return { success: false, processed: 0, errors: 0, conflictsDetected: 0 };
+  }
+
+  isFlushing = true;
+  let processed = 0;
+  let errors = 0;
+  let conflictsDetected = 0;
+  const remaining: OfflineOperation[] = [];
+
+  try {
+    for (const op of queue) {
+      if (!isFirebaseReadyForSync()) {
+        remaining.push(op);
+        continue;
+      }
+      try {
+        if (op.type === 'save_student') {
+          const s = op.payload as Student;
+          const res = await processStudentWithConflictCheck(
+            s,
+            { baseUpdatedAt: op.baseUpdatedAt, baseSnapshot: op.baseSnapshot },
+            op.timestamp
+          );
+          if (res.conflict) {
+            upsertSyncConflict(res.conflict);
+            conflictsDetected++;
+          } else {
+            processed++;
+          }
+        } else if (op.type === 'delete_student') {
+          await deleteStudentFromFirestore(op.payload as string);
+          processed++;
+        } else if (op.type === 'batch_sync') {
+          const list = Array.isArray(op.payload) ? (op.payload as Student[]) : [];
+          if (list.length <= 25) {
+            // Check student-by-student against server before overwriting
+            for (const s of list) {
+              if (!s?.id) continue;
+              const baseMeta = op.studentBaseMap?.[s.id];
+              const res = await processStudentWithConflictCheck(s, baseMeta, op.timestamp);
+              if (res.conflict) {
+                upsertSyncConflict(res.conflict);
+                conflictsDetected++;
+              } else {
+                processed++;
+              }
+            }
+          } else {
+            await batchSyncStudents(list);
+            processed++;
+          }
+        } else if (op.type === 'save_teacher') {
+          await saveTeacherToFirestore(op.payload as Teacher);
+          processed++;
+        } else if (op.type === 'delete_teacher') {
+          await deleteTeacherFromFirestore(op.payload as string);
+          processed++;
+        } else if (op.type === 'batch_sync_teachers') {
+          await batchSyncTeachers(op.payload as Teacher[]);
+          processed++;
+        } else if (op.type === 'save_turma') {
+          await saveTurmaToFirestore(op.payload as TurmaData);
+          processed++;
+        } else if (op.type === 'batch_sync_turmas') {
+          await batchSyncTurmas(op.payload as TurmaData[]);
+          processed++;
+        } else if (op.type === 'save_audit_log') {
+          await saveAuditLogToFirestore(op.payload as AuditLog);
+          processed++;
+        } else if (op.type === 'save_class_observation') {
+          await saveClassObservationToFirestore(op.payload as ClassObservation);
+          processed++;
+        } else if (op.type === 'delete_class_observation') {
+          await deleteClassObservationFromFirestore(op.payload as string);
+          processed++;
+        } else if (op.type === 'save_platform_goal') {
+          await savePlatformGoalToFirestore(op.payload as ScopedGoalConfigDoc);
+          processed++;
+        } else if (op.type === 'batch_sync_goals') {
+          await batchSyncPlatformGoals(op.payload as ScopedGoalConfigDoc[]);
+          processed++;
+        }
+      } catch (err) {
+        console.warn(`Erro ao sincronizar operação offline (${op.description}):`, err);
+        if (isPermissionDeniedError(err)) {
+          const entityId = String(op.payload?.id || op.id);
+          const entityLabel =
+            op.payload?.name
+              ? `${op.payload.name}${op.payload.turma ? ` (${op.payload.turma})` : ''}`
+              : op.description;
+          upsertSyncConflict({
+            id: `conflict_perm_${op.id}`,
+            entityType:
+              op.type === 'save_class_observation'
+                ? 'class_observation'
+                : op.type === 'save_turma'
+                  ? 'turma'
+                  : 'student',
+            entityId,
+            entityLabel,
+            reason: 'permission_denied',
+            detectedAt: new Date().toISOString(),
+            localTimestamp: op.timestamp,
+            localData: op.payload,
+            diffs: [],
+            errorMessage:
+              'Sem permissão na nuvem para gravar este item (sua turma ou perfil pode ter sido alterado pela direção). Copie o texto antes de descartar.',
+          });
+          conflictsDetected++;
+        } else {
+          errors++;
+          remaining.push(op);
+        }
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      if (remaining.length === 0) {
+        localStorage.removeItem(STORAGE_KEY);
+      } else {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(remaining));
+      }
+      emitQueueEvent('edugestor_offline_queue_changed', remaining.length);
+      if (processed > 0 || errors > 0 || conflictsDetected > 0) {
+        emitQueueEvent('edugestor_offline_queue_synced', {
+          processed,
+          errors,
+          conflictsDetected,
+          remaining: remaining.length,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
+
+    return { success: errors === 0 && conflictsDetected === 0, processed, errors, conflictsDetected };
+  } finally {
+    isFlushing = false;
+  }
+}
+
+/**
+ * Setup auto-sync trigger on browser 'online', simulated network recovery, and custom offline enqueue events
+ */
+export function setupAutoSync(
+  onSyncComplete?: (result: { processed: number; errors: number; conflictsDetected: number }) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+
+  const handleOnline = async () => {
+    if (!isNetworkOnline() || !isFirebaseReadyForSync()) return;
+    const result = await flushOfflineQueue();
+    if (onSyncComplete) {
+      onSyncComplete(result);
+    }
+  };
+
+  const handleNetworkStatusChanged = (e: Event) => {
+    const detail = (e as CustomEvent<{ online?: boolean }>).detail;
+    if (detail?.online) {
+      setTimeout(handleOnline, 250);
+    }
+  };
+
+  const handleEnqueueEvent = (e: Event) => {
+    const customEvent = e as CustomEvent<{
+      type: OfflineOperation['type'];
+      payload: any;
+      description: string;
+      baseUpdatedAt?: string;
+      baseSnapshot?: Record<string, any>;
+    }>;
+    if (customEvent.detail?.type) {
+      enqueueOfflineOperation(
+        customEvent.detail.type,
+        customEvent.detail.payload,
+        customEvent.detail.description || 'Operação pendente',
+        {
+          baseUpdatedAt: customEvent.detail.baseUpdatedAt,
+          baseSnapshot: customEvent.detail.baseSnapshot,
+        }
+      );
+    }
+  };
+
+  window.addEventListener('online', handleOnline);
+  window.addEventListener(NETWORK_STATUS_EVENT, handleNetworkStatusChanged);
+  window.addEventListener('edugestor_enqueue_offline', handleEnqueueEvent);
+
+  if (isNetworkOnline() && isFirebaseReadyForSync() && getOfflineQueueCount() > 0) {
+    setTimeout(handleOnline, 1000);
+  }
+
+  return () => {
+    window.removeEventListener('online', handleOnline);
+    window.removeEventListener(NETWORK_STATUS_EVENT, handleNetworkStatusChanged);
+    window.removeEventListener('edugestor_enqueue_offline', handleEnqueueEvent);
+  };
+}

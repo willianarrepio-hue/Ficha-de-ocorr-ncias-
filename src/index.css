@@ -1,0 +1,188 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap');
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Custom utility for horizontal touch-friendly scrolling without clutter */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media print {
+  /* Standard A4 Margins */
+  @page {
+    size: A4;
+    margin: 1.5cm;
+  }
+
+  body {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  /* When printing an isolated A4 Parecer or Document Portal */
+  body.printing-a4-portal #edugestor-root {
+    display: none !important;
+  }
+
+  body.printing-a4-portal #a4-print-portal-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  /* Prevent single-page truncation by disabling fixed-height layout wrappers */
+  html, body, #root, #edugestor-root, .h-screen, .overflow-hidden, .flex-col, .flex-1, main {
+    height: auto !important;
+    min-height: auto !important;
+    overflow: visible !important;
+    overflow-y: visible !important;
+    position: static !important;
+    display: block !important;
+  }
+
+  /* Force full-width workspace container without restrictions */
+  #main-scrollable-content,
+  #main-scrollable-content > div,
+  #alunos-view,
+  #conselho-classe-container,
+  #conselho-classe-hub {
+    width: 100% !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    display: block !important;
+  }
+
+  /* Hide navigation, sidebar, headers and interactive widgets */
+  #main-sidebar,
+  #main-header,
+  #mobile-bottom-nav,
+  #mobile-nav-drawer,
+  #print-hide-header,
+  #list-filters-header,
+  #phrase-bank-sidebar,
+  #api-key-error,
+  #welcome-banner,
+  #stats-grid,
+  #recent-activities,
+  #platform-metrics,
+  #add-student-form,
+  #conselho-controls-panel,
+  #btn-collapse-sidebar,
+  button,
+  select,
+  input,
+  textarea,
+  iframe,
+  .no-print {
+    display: none !important;
+    opacity: 0 !important;
+    visibility: hidden !important;
+    height: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  /* Format content blocks nicely */
+  #prontuario-container,
+  #printable-conselho-report,
+  #a4-parecer-print-sheet {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+
+  #prontuario-linha-tempo {
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  /* Stack grid layouts to full width for sequential A4 flow */
+  .grid {
+    display: block !important;
+  }
+
+  .grid > div, .lg\:grid-cols-3 > *, .lg\:grid-cols-4 > * {
+    width: 100% !important;
+    margin-bottom: 1.25rem !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    display: block !important;
+  }
+
+  /* Ensure timeline events or cards don't break awkwardly mid-page */
+  .page-break-avoid, [id^="event-"], .bg-white, .dark\:bg-slate-800 {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  /* Clear dark mode background and force high-contrast black text on white paper */
+  .bg-white, .dark\:bg-slate-800, .bg-slate-50, .dark\:bg-slate-900 {
+    background-color: #ffffff !important;
+    background: #ffffff !important;
+    border-color: #cbd5e1 !important;
+    color: #0f172a !important;
+  }
+
+  .dark body, .dark #edugestor-root, .dark main, .dark #prontuario-container, .dark #printable-conselho-report, .dark .bg-slate-800 {
+    background-color: #ffffff !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+  }
+
+  h1, h2, h3, h4, h5, h6, p, span, li, strong, td, th {
+    color: #0f172a !important;
+  }
+
+  .dark h1, .dark h2, .dark h3, .dark h4, .dark h5, .dark h6, .dark p, .dark span, .dark li, .dark strong, .dark td, .dark th {
+    color: #0f172a !important;
+  }
+
+  .bg-blue-50, .dark\:bg-blue-950\/50, .bg-blue-50\/50 {
+    background-color: #eff6ff !important;
+    border: 1px solid #bfdbfe !important;
+  }
+  .bg-amber-50, .dark\:bg-amber-950\/30 {
+    background-color: #fffbeb !important;
+    border: 1px solid #fde68a !important;
+  }
+  .bg-emerald-50, .dark\:bg-emerald-950\/30 {
+    background-color: #f0fdf4 !important;
+    border: 1px solid #bbf7d0 !important;
+  }
+  .bg-indigo-50\/45, .dark\:bg-indigo-950\/20 {
+    background-color: #e0e7ff !important;
+    border: 1px solid #c7d2fe !important;
+  }
+
+  hr, .border, .border-b, .border-t, .border-l, .border-r {
+    border-color: #cbd5e1 !important;
+  }
+}
