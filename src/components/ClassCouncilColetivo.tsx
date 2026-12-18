@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Student, Teacher, ClassObservation } from '../types';
 import { 
   Sparkles, RefreshCw, AlertCircle, FileText, Printer, Check, 
@@ -6,6 +6,13 @@ import {
 } from 'lucide-react';
 import { PrintReportButton } from './PrintReportButton';
 import { postAiWithTimeout } from '../utils/aiClient';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
+import {
+  areSameTurma,
+  dedupeTurmaNames,
+  getArchivedOnlyTurmaKeys,
+  normalizeTurmaText,
+} from '../utils/schoolDirectory';
 
 interface ClassCouncilColetivoProps {
   students: Student[];
@@ -18,7 +25,35 @@ export default function ClassCouncilColetivo({
   teacher, 
   observations 
 }: ClassCouncilColetivoProps) {
-  const [selectedTurma, setSelectedTurma] = useState<string>(teacher.turmas[0] || '6ºA');
+  const [turmasSyncTick, setTurmasSyncTick] = useState(0);
+
+  useEffect(() => {
+    const handleTurmasUpdated = () => setTurmasSyncTick((v) => v + 1);
+    window.addEventListener('edugestor_turmas_updated', handleTurmasUpdated);
+    return () => window.removeEventListener('edugestor_turmas_updated', handleTurmasUpdated);
+  }, []);
+
+  const turmaOptions = useMemo(() => {
+    const archivedKeys = getArchivedOnlyTurmaKeys(
+      teacher.school?.name,
+      teacher.role === 'super-admin'
+    );
+    return dedupeTurmaNames([
+      ...(teacher.turmas || []).filter((tm) => !archivedKeys.has(normalizeTurmaText(tm))),
+      ...students
+        .filter((s) => isStudentActiveInTurma(s) && s.turma && !archivedKeys.has(normalizeTurmaText(s.turma)))
+        .map((s) => s.turma),
+    ]);
+  }, [teacher.school?.name, teacher.role, JSON.stringify(teacher.turmas || []), students, turmasSyncTick]);
+
+  const [selectedTurma, setSelectedTurma] = useState<string>(turmaOptions[0] || teacher.turmas[0] || '6ºA');
+
+  useEffect(() => {
+    if (turmaOptions.length > 0 && !turmaOptions.some((t) => areSameTurma(t, selectedTurma))) {
+      setSelectedTurma(turmaOptions[0]);
+    }
+  }, [turmaOptions, selectedTurma]);
+
   const [selectedBimestre, setSelectedBimestre] = useState<string>('1º Bimestre');
   const [selectedDiscipline, setSelectedDiscipline] = useState<string>(teacher.disciplines[0] || 'Língua Portuguesa');
   const [schoolName] = useState<string>(teacher.school.name);
@@ -27,9 +62,13 @@ export default function ClassCouncilColetivo({
   const [report, setReport] = useState<any | null>(null);
   const [apiKeyError, setApiKeyError] = useState<string | null>(null);
 
-  // Filter local class observations and students to pass to API
-  const classStudents = students.filter(s => s.turma === selectedTurma);
-  const classObservations = observations.filter(o => o.turma === selectedTurma && o.bimestre === selectedBimestre);
+  // Filter local class observations and active students to pass to API
+  const classStudents = students.filter(
+    (s) => isStudentActiveInTurma(s) && areSameTurma(s.turma, selectedTurma)
+  );
+  const classObservations = observations.filter(
+    (o) => areSameTurma(o.turma, selectedTurma) && o.bimestre === selectedBimestre
+  );
 
   const handleGenerateClassCouncil = async () => {
     setLoading(true);
@@ -134,7 +173,7 @@ export default function ClassCouncilColetivo({
                 }}
                 className="w-full bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 focus:outline-hidden"
               >
-                {teacher.turmas.map(t => (
+                {turmaOptions.map(t => (
                   <option key={t} value={t}>{t}</option>
                 ))}
               </select>

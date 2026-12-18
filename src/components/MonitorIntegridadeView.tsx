@@ -39,7 +39,7 @@ import { Teacher, Student, Invitation, SystemNotification, TechnicalLog, AuditLo
 import { deduplicateTeachers } from '../mockData';
 import { recordAuditLog, batchSyncTeachers, isFirebaseReadyForSync, testConnection } from '../firebase';
 import { runComprehensiveSecurityAndOfflineAudit, RulesAuditSummary } from '../rulesTestSuite';
-import { useOnlineStatus, isSimulatedOffline, setSimulatedOffline } from '../hooks/useOnlineStatus';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { getOfflineQueue, enqueueOfflineOperation, flushOfflineQueue } from '../offlineSync';
 
 interface MonitorIntegridadeViewProps {
@@ -47,6 +47,16 @@ interface MonitorIntegridadeViewProps {
 }
 
 export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeViewProps) {
+  const isSuperAdmin =
+    teacher.role === 'super-admin' ||
+    teacher.email?.toLowerCase().trim() === 'willian.arrepio@gmail.com';
+  const normalizedTeacherSchool = teacher.school?.name?.trim().toLowerCase() || '';
+  const belongsToCurrentSchool = (schoolName?: string) => {
+    if (isSuperAdmin) return true;
+    if (!normalizedTeacherSchool) return false;
+    return (schoolName || '').trim().toLowerCase() === normalizedTeacherSchool;
+  };
+
   // Tabs: monitor (Auto-Heal), invitations (Flow), smtp (Config), tests (SMTP Lab), notifications (Central & Hierarchy), queue (Retry Queue), audit (Audit logs), security (Rules & Offline)
   const [activeTab, setActiveTab] = useState<'monitor' | 'invitations' | 'smtp' | 'tests' | 'notifications' | 'queue' | 'audit' | 'security'>('monitor');
   const isNetworkUp = useOnlineStatus();
@@ -211,6 +221,10 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
   };
 
   useEffect(() => {
+    if (!isSuperAdmin && ['smtp', 'tests', 'notifications', 'queue'].includes(activeTab)) {
+      setActiveTab('monitor');
+      return;
+    }
     refreshMasterLists();
     if (activeTab === 'security') {
       setSecurityAudit(runComprehensiveSecurityAndOfflineAudit());
@@ -240,7 +254,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
       window.removeEventListener('edugestor_active_users_updated', handleUsersUpdate);
       window.removeEventListener('edugestor_offline_queue_changed', handleQueueRefresh);
     };
-  }, [activeTab]);
+  }, [activeTab, isSuperAdmin]);
 
   // Run integrity diagnosis
   const runIntegrityCheck = () => {
@@ -621,6 +635,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
       role: newInviteRole,
       disciplines: newInviteDisciplines.split(',').map(d => d.trim()).filter(Boolean),
       turmas: newInviteTurmas,
+      school: teacher.school,
       invitedBy: teacher.name,
       createdAt: new Date().toLocaleDateString('pt-BR'),
       status: 'created'
@@ -1038,7 +1053,18 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
     return matchesSearch && matchesResult;
   });
 
+  const scopedActiveUsers = isSuperAdmin
+    ? activeUsers
+    : activeUsers.filter((u) => belongsToCurrentSchool(u.school?.name));
+  const scopedInvitations = isSuperAdmin
+    ? invitations
+    : invitations.filter((inv) => !inv.school?.name || belongsToCurrentSchool(inv.school.name));
+  const scopedPendingUsers = isSuperAdmin
+    ? pendingUsers
+    : pendingUsers.filter((u) => belongsToCurrentSchool(u.school?.name));
+
   const filteredAuditLogs = auditLogs.filter(log => {
+    if (!belongsToCurrentSchool(log.schoolName)) return false;
     return (
       log.userName.toLowerCase().includes(auditSearch.toLowerCase()) ||
       log.action.toLowerCase().includes(auditSearch.toLowerCase()) ||
@@ -1050,11 +1076,11 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
   // Hierarchy calculations
   // Direct school administrators can see all unit records and track lower profiles
   const superiorRoles = ['diretor', 'vice-diretor', 'coordenador', 'super-admin'];
-  const hasSuperiorAcess = superiorRoles.includes(teacher.role) || teacher.email === 'willian.arrepio@gmail.com';
+  const hasSuperiorAcess = superiorRoles.includes(teacher.role) || isSuperAdmin;
 
-  const failedInvitesCount = invitations.filter(i => i.status === 'failed').length;
-  const activeInvitesCount = invitations.filter(i => i.status !== 'approved' && i.status !== 'rejected').length;
-  const pendingApprovalsCount = pendingUsers.length;
+  const failedInvitesCount = scopedInvitations.filter(i => i.status === 'failed').length;
+  const activeInvitesCount = scopedInvitations.filter(i => i.status !== 'approved' && i.status !== 'rejected').length;
+  const pendingApprovalsCount = scopedPendingUsers.length;
 
   return (
     <div className="space-y-6 animate-fade-in" id="monitor-integridade-view">
@@ -1106,61 +1132,65 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
           }`}
         >
           <Link className="w-4 h-4" />
-          <span>Fluxo de Convites ({invitations.length})</span>
+          <span>Fluxo de Convites ({scopedInvitations.length})</span>
         </button>
 
-        <button
-          onClick={() => setActiveTab('smtp')}
-          className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
-            activeTab === 'smtp' 
-              ? 'border-blue-600 text-blue-600 dark:text-blue-400' 
-              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-          }`}
-        >
-          <Settings className="w-4 h-4" />
-          <span>Configuração SMTP</span>
-        </button>
+        {isSuperAdmin && (
+          <>
+            <button
+              onClick={() => setActiveTab('smtp')}
+              className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
+                activeTab === 'smtp' 
+                  ? 'border-blue-600 text-blue-600 dark:text-blue-400' 
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+              <span>Configuração SMTP</span>
+            </button>
 
-        <button
-          onClick={() => setActiveTab('tests')}
-          className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
-            activeTab === 'tests' 
-              ? 'border-blue-600 text-blue-600 dark:text-blue-400' 
-              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-          }`}
-        >
-          <Server className="w-4 h-4" />
-          <span>Laboratório SMTP</span>
-        </button>
+            <button
+              onClick={() => setActiveTab('tests')}
+              className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
+                activeTab === 'tests' 
+                  ? 'border-blue-600 text-blue-600 dark:text-blue-400' 
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <Server className="w-4 h-4" />
+              <span>Laboratório SMTP</span>
+            </button>
 
-        <button
-          onClick={() => setActiveTab('notifications')}
-          className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
-            activeTab === 'notifications' 
-              ? 'border-blue-600 text-blue-600 dark:text-blue-400' 
-              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-          }`}
-        >
-          <Bell className="w-4 h-4" />
-          <span>Central & Hierarquia ({notifications.length})</span>
-        </button>
+            <button
+              onClick={() => setActiveTab('notifications')}
+              className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
+                activeTab === 'notifications' 
+                  ? 'border-blue-600 text-blue-600 dark:text-blue-400' 
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              <span>Central & Hierarquia ({notifications.length})</span>
+            </button>
 
-        <button
-          onClick={() => setActiveTab('queue')}
-          className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
-            activeTab === 'queue' 
-              ? 'border-blue-600 text-blue-600 dark:text-blue-400' 
-              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-          }`}
-        >
-          <Activity className="w-4 h-4" />
-          <span>Fila de Reenvio ({failedInvitesCount})</span>
-          {failedInvitesCount > 0 && (
-            <span className="ml-1 px-1.5 py-0.2 text-[9px] font-bold text-white bg-rose-500 rounded-full animate-bounce">
-              {failedInvitesCount}
-            </span>
-          )}
-        </button>
+            <button
+              onClick={() => setActiveTab('queue')}
+              className={`px-4 py-2.5 text-xs font-bold uppercase tracking-wider border-b-2 transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
+                activeTab === 'queue' 
+                  ? 'border-blue-600 text-blue-600 dark:text-blue-400' 
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <Activity className="w-4 h-4" />
+              <span>Fila de Reenvio ({failedInvitesCount})</span>
+              {failedInvitesCount > 0 && (
+                <span className="ml-1 px-1.5 py-0.2 text-[9px] font-bold text-white bg-rose-500 rounded-full animate-bounce">
+                  {failedInvitesCount}
+                </span>
+              )}
+            </button>
+          </>
+        )}
 
         <button
           onClick={() => setActiveTab('audit')}
@@ -1246,10 +1276,18 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                     <span className="text-slate-850 dark:text-white font-black text-sm">{teacher.school?.name || 'Não vinculada'}</span>
                   </div>
                   <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
-                    <span className="text-slate-500 dark:text-slate-400 block font-bold">E-mails Falhos na Fila</span>
-                    <span className={`font-black text-sm ${failedInvitesCount > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-white'}`}>
-                      {failedInvitesCount} pendências
+                    <span className="text-slate-500 dark:text-slate-400 block font-bold">
+                      {isSuperAdmin ? 'E-mails Falhos na Fila' : 'Colaboradores Ativos'}
                     </span>
+                    {isSuperAdmin ? (
+                      <span className={`font-black text-sm ${failedInvitesCount > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-white'}`}>
+                        {failedInvitesCount} pendências
+                      </span>
+                    ) : (
+                      <span className="font-black text-sm text-slate-800 dark:text-white">
+                        {scopedActiveUsers.length} na unidade
+                      </span>
+                    )}
                   </div>
                   <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-100 dark:border-slate-800 space-y-1">
                     <span className="text-slate-500 dark:text-slate-400 block font-bold">Convites Ativos Sem Resposta</span>
@@ -1316,7 +1354,11 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                 <h3 className="text-sm font-extrabold text-slate-850 dark:text-slate-200 uppercase tracking-wider flex items-center">
                   <Plus className="w-4 h-4 mr-1 text-indigo-500" /> Criar Convite Seguro
                 </h3>
-                <p className="text-[11px] text-slate-400 mt-1">Gere um novo acesso pré-autorizado. O e-mail será processado na fila SMTP automaticamente.</p>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  {isSuperAdmin
+                    ? 'Gere um novo acesso pré-autorizado. O e-mail será processado na fila SMTP automaticamente.'
+                    : 'Gere uma pré-autorização para que o colaborador entre na unidade usando sua conta Google.'}
+                </p>
               </div>
 
               <form onSubmit={handleCreateInviteDirect} className="space-y-4 text-xs">
@@ -1387,7 +1429,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                   className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold rounded-lg flex items-center justify-center space-x-1.5 shadow-sm transition-all cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>Emitir Convite & Disparar SMTP</span>
+                  <span>{isSuperAdmin ? 'Emitir Convite & Disparar SMTP' : 'Emitir Pré-Autorização'}</span>
                 </button>
               </form>
             </div>
@@ -1398,7 +1440,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                 <h3 className="text-sm font-extrabold text-slate-850 dark:text-slate-200 uppercase tracking-wider flex items-center">
                   <Activity className="w-4 h-4 mr-1.5 text-blue-500" /> Painel de Status de Convites Emitidos
                 </h3>
-                <span className="text-[10px] font-bold text-slate-400">{invitations.length} cadastrados</span>
+                <span className="text-[10px] font-bold text-slate-400">{scopedInvitations.length} cadastrados</span>
               </div>
 
               {journeyActiveId && (
@@ -1419,7 +1461,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                 </div>
               )}
 
-              {invitations.length === 0 ? (
+              {scopedInvitations.length === 0 ? (
                 <div className="text-center py-16 text-slate-400 space-y-3">
                   <Mail className="w-12 h-12 text-slate-300 dark:text-slate-700 mx-auto" />
                   <p className="text-xs font-bold text-slate-600 dark:text-slate-400">Nenhum convite seguro emitido no banco de dados.</p>
@@ -1427,7 +1469,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                 </div>
               ) : (
                 <div className="space-y-3 max-h-[460px] overflow-y-auto pr-2">
-                  {invitations.map((inv) => {
+                  {scopedInvitations.map((inv) => {
                     const statusCfg = getStatusLabelAndStyle(inv.status);
                     const isFailed = inv.status === 'failed';
                     return (
@@ -1508,7 +1550,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
         )}
 
         {/* Configuração SMTP Tab */}
-        {activeTab === 'smtp' && (
+        {activeTab === 'smtp' && isSuperAdmin && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 lg:col-span-2">
               <div className="pb-3 border-b border-slate-100 dark:border-slate-800/60">
@@ -1698,7 +1740,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
         )}
 
         {/* Laboratório SMTP Tab */}
-        {activeTab === 'tests' && (
+        {activeTab === 'tests' && isSuperAdmin && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 animate-fade-in">
             {/* Input and Configuration of Simulator */}
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 lg:col-span-1 h-fit text-xs">
@@ -1814,7 +1856,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
         )}
 
         {/* Central de Notificações Tab */}
-        {activeTab === 'notifications' && (
+        {activeTab === 'notifications' && isSuperAdmin && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 animate-fade-in">
             {/* Hierarchy notification routing explanation */}
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 lg:col-span-1 h-fit text-xs">
@@ -1916,7 +1958,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
         )}
 
         {/* Fila de Reenvio Tab */}
-        {activeTab === 'queue' && (
+        {activeTab === 'queue' && isSuperAdmin && (
           <div className="space-y-4 animate-fade-in">
             <div className="p-5 bg-amber-50/50 dark:bg-amber-950/10 rounded-2xl border border-amber-200 dark:border-amber-900/50 flex flex-col md:flex-row md:items-center justify-between gap-4 text-xs">
               <div className="space-y-1">
@@ -2124,10 +2166,10 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                 <div className="pb-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-extrabold text-slate-850 dark:text-slate-200 uppercase tracking-wider flex items-center">
-                      <Database className="w-4 h-4 mr-1.5 text-amber-500" /> Simulador de Lançamento Offline & Reconexão
+                      <Database className="w-4 h-4 mr-1.5 text-amber-500" /> Fila de Reenvio Automático na Nuvem
                     </h3>
                     <p className="text-[11px] text-slate-400 mt-0.5">
-                      Valida que registros lançados sem internet são salvos no armazenamento local + fila de envio e sincronizados ao reconectar.
+                      Monitora eventuais registros retidos em caso de queda momentânea de sinal e permite reenvio imediato para o Cloud Firestore.
                     </p>
                   </div>
                   <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
@@ -2135,7 +2177,7 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                       ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
                       : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
                   }`}>
-                    {isNetworkUp ? 'Rede Ativa' : isSimulatedOffline() ? 'Offline (Simulado)' : 'Sem Rede'}
+                    {isNetworkUp ? 'Rede Ativa' : 'Sem Rede'}
                   </span>
                 </div>
 
@@ -2145,66 +2187,43 @@ export default function MonitorIntegridadeView({ teacher }: MonitorIntegridadeVi
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !isSimulatedOffline();
-                      setSimulatedOffline(next);
-                      setOfflineSimMessage(
-                        next
-                          ? 'Modo Offline simulado ativado! Agora clique em "Simular Lançamento Offline" ou lance uma ocorrência real em Registro Rápido.'
-                          : 'Conexão restaurada! Se houver sessão Google ativa, a fila offline é descarregada automaticamente.'
-                      );
-                    }}
-                    className={`py-2.5 px-3 rounded-xl font-bold border cursor-pointer transition-colors ${
-                      isSimulatedOffline()
-                        ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
-                        : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
-                    }`}
-                  >
-                    {isSimulatedOffline() ? '1. Restaurar Conexão' : '1. Simular Desconexão'}
-                  </button>
-
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                   <button
                     type="button"
                     onClick={() => {
                       const sampleAudit: AuditLog = {
-                        id: `log_offline_test_${Date.now()}`,
+                        id: `log_retry_test_${Date.now()}`,
                         timestamp: new Date().toISOString(),
-                        action: 'offline_test_entry',
+                        action: 'queue_retry_test_entry',
                         userId: teacher.id,
                         userName: teacher.name,
                         userRole: teacher.role,
-                        details: 'Lançamento de verificação em modo offline salvo localmente na fila de sincronização.',
+                        details: 'Verificação automática de fila de reenvio na nuvem.',
                         schoolName: teacher.school.name,
                       };
-                      enqueueOfflineOperation('save_audit_log', sampleAudit, 'Teste de lançamento offline');
+                      enqueueOfflineOperation('save_audit_log', sampleAudit, 'Teste da fila de reenvio');
                       setOfflineQueueSnapshot(getOfflineQueue());
-                      setOfflineSimMessage('Registro enfileirado localmente na fila offline com segurança!');
+                      setOfflineSimMessage('Registro de diagnóstico adicionado à fila automática de reenvio.');
                     }}
                     className="py-2.5 px-3 rounded-xl font-bold bg-slate-800 hover:bg-slate-900 text-white cursor-pointer transition-colors"
                   >
-                    2. Enfileirar Registro Teste
+                    1. Enfileirar Registro Teste
                   </button>
 
                   <button
                     type="button"
                     onClick={async () => {
-                      if (isSimulatedOffline()) {
-                        setSimulatedOffline(false);
-                      }
                       const res = await flushOfflineQueue();
                       setOfflineQueueSnapshot(getOfflineQueue());
                       if (isFirebaseReadyForSync()) {
                         setOfflineSimMessage(`Sincronização executada: ${res.processed} enviados, ${res.errors} falhas.`);
                       } else {
-                        setOfflineSimMessage('Conexão restaurada. Autentique com Google no topo para enviar a fila para o Cloud Firestore.');
+                        setOfflineSimMessage('Autentique com Google no topo para enviar a fila para o Cloud Firestore.');
                       }
                     }}
                     className="py-2.5 px-3 rounded-xl font-bold bg-blue-600 hover:bg-blue-700 text-white cursor-pointer transition-colors"
                   >
-                    3. Sincronizar Fila ({offlineQueueSnapshot.length})
+                    2. Sincronizar Fila ({offlineQueueSnapshot.length})
                   </button>
                 </div>
 

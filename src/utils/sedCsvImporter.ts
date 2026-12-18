@@ -1,4 +1,5 @@
-import { Student, StudentTransferRecord, Teacher } from '../types';
+import { Student, StudentTransferRecord, Teacher, TimelineEvent } from '../types';
+import { areSameTurma, belongsToSchool, canonicalizeSchoolName } from './schoolDirectory';
 
 export type SedSituationCategory = 'ativo' | 'transferido' | 'nao_comparecimento';
 
@@ -45,6 +46,7 @@ export type ReconciliationActionKind =
   | 'update_active'
   | 'alert_nao_comparecimento'
   | 'reactivated'
+  | 'promocao_serie'
   | 'remanejamento'
   | 'transferred_out'
   | 'unchanged';
@@ -63,8 +65,16 @@ export interface MissingFromCsvStudent {
   archiveByDefault: boolean;
 }
 
+export interface SedReconcileOptions {
+  targetSchoolYear?: string;
+  recordTimelineMilestone?: boolean;
+  targetSchoolName?: string;
+}
+
 export interface SedReconciliationSummary {
   turmaName: string;
+  targetSchoolYear?: string;
+  targetSchoolName?: string;
   items: ReconciliationItem[];
   missingFromCsv: MissingFromCsvStudent[];
   counts: {
@@ -74,6 +84,7 @@ export interface SedReconciliationSummary {
     updated: number;
     naoComparecimentoAlerts: number;
     reactivated: number;
+    promocoesSerie: number;
     remanejamentos: number;
     transferredOut: number;
     unchanged: number;
@@ -90,6 +101,7 @@ export function canImportSedRoster(teacher?: Teacher | null): boolean {
     teacher.role === 'diretor' ||
     teacher.role === 'admin-geral' ||
     teacher.role === 'super-admin' ||
+    Boolean(teacher.independentSchool) ||
     emailLower === 'willian.arrepio@gmail.com'
   );
 }
@@ -184,11 +196,15 @@ export function formatIsoToBrDate(isoDate?: string): string {
 
 export function classifySedSituation(rawSituation: string): SedSituationCategory {
   const norm = normalizeHeaderText(rawSituation || '');
-  if (!norm || norm === 'ativo' || norm === 'matriculado' || norm.includes('ativo')) {
-    if (norm.includes('transfer') || norm.includes('baixa')) return 'transferido';
+  if (!norm) {
     return 'ativo';
   }
-  if (norm.includes('comparecimento') || norm.includes('evasao') || norm.includes('abandon')) {
+  if (
+    norm.includes('comparecimento') ||
+    norm.includes('evasao') ||
+    norm.includes('abandon') ||
+    norm.includes('ausente')
+  ) {
     return 'nao_comparecimento';
   }
   if (
@@ -197,11 +213,34 @@ export function classifySedSituation(rawSituation: string): SedSituationCategory
     norm.includes('remanej') ||
     norm.includes('desist') ||
     norm.includes('conclu') ||
-    norm.includes('encerr')
+    norm.includes('encerr') ||
+    norm.includes('inativo') ||
+    norm.includes('cessad')
   ) {
     return 'transferido';
   }
+  if (norm === 'ativo' || norm === 'matriculado' || norm.includes('ativo')) {
+    return 'ativo';
+  }
   return 'ativo';
+}
+
+export function isInactiveSedSituation(sedSituation?: string): boolean {
+  if (!sedSituation || !sedSituation.trim()) return false;
+  return classifySedSituation(sedSituation) !== 'ativo';
+}
+
+export function isStudentActiveInTurma(
+  student?: Pick<Student, 'status' | 'sedSituation'> | null
+): boolean {
+  if (!student) return false;
+  if (student.status === 'archived' || student.status === 'transferred_school') {
+    return false;
+  }
+  if (isInactiveSedSituation(student.sedSituation)) {
+    return false;
+  }
+  return true;
 }
 
 function getSituationPriority(category: SedSituationCategory): number {
@@ -406,16 +445,55 @@ function normalizeEmailForCompare(val?: string): string {
   return (val || '').trim().toLowerCase();
 }
 
+export function parseGradeProgressionScore(turmaName: string): number | null {
+  const norm = normalizeHeaderText(turmaName || '');
+  if (!norm) return null;
+
+  const emMatch = /(\d{1,2})\s*(?:o|a)?\s*(?:serie\s*)?(?:em|medio|m\b)/.exec(norm);
+  if (emMatch) {
+    const num = Number.parseInt(emMatch[1], 10);
+    if (num >= 1 && num <= 4) return 9 + num;
+  }
+
+  const termoMatch = /(\d{1,2})\s*(?:o|a)?\s*termo/.exec(norm);
+  if (termoMatch) {
+    const num = Number.parseInt(termoMatch[1], 10);
+    if (num >= 1 && num <= 8) return 20 + num;
+  }
+
+  const leadingMatch = /^(\d{1,2})/.exec(norm);
+  if (leadingMatch) {
+    const num = Number.parseInt(leadingMatch[1], 10);
+    if (num >= 1 && num <= 9) return num;
+  }
+
+  return null;
+}
+
 export function reconcileSedRoster(
   parsedRows: ParsedSedRow[],
   existingStudents: Student[],
   targetTurmaName: string,
-  actor: Teacher
+  actor: Teacher,
+  options?: SedReconcileOptions
 ): SedReconciliationSummary {
   const normalizedTurma = targetTurmaName.trim();
+  const targetSchoolYear = options?.targetSchoolYear?.trim() || undefined;
+  const recordTimelineMilestone = Boolean(options?.recordTimelineMilestone);
+  const resolvedSchoolName =
+    canonicalizeSchoolName(options?.targetSchoolName || actor.school?.name || 'E.E. Professor Alcides dos Santos') ||
+    'E.E. Professor Alcides dos Santos';
+  const isStudentInTargetSchool = (st: Student) => belongsToSchool(st.schoolName, resolvedSchoolName);
   const raLookup = new Map<string, Student>();
 
-  for (const st of existingStudents) {
+  // Prioritize same-school students first so multi-school admins don't cross-match identical RAs from other units
+  const orderedStudents = [...existingStudents].sort((a, b) => {
+    const aSame = isStudentInTargetSchool(a) ? 0 : 1;
+    const bSame = isStudentInTargetSchool(b) ? 0 : 1;
+    return aSame - bSame;
+  });
+
+  for (const st of orderedStudents) {
     const keys = buildRaMatchKeys(st.ra);
     for (const k of keys) {
       if (!raLookup.has(k)) {
@@ -428,6 +506,7 @@ export function reconcileSedRoster(
   const items: ReconciliationItem[] = [];
   const nowIso = new Date().toISOString();
   const todayDate = nowIso.split('T')[0];
+  const nowTime = `${String(new Date().getHours()).padStart(2, '0')}:${String(new Date().getMinutes()).padStart(2, '0')}`;
 
   const counts = {
     newActive: 0,
@@ -436,6 +515,7 @@ export function reconcileSedRoster(
     updated: 0,
     naoComparecimentoAlerts: 0,
     reactivated: 0,
+    promocoesSerie: 0,
     remanejamentos: 0,
     transferredOut: 0,
     unchanged: 0,
@@ -458,6 +538,7 @@ export function reconcileSedRoster(
       const deterministicId = `st_sed_${alnumRa || Date.now()}`.slice(0, 128);
       const isTransfer = row.situationCategory === 'transferido';
       const isNaoComp = row.situationCategory === 'nao_comparecimento';
+      const isInactive = isTransfer || isNaoComp;
 
       const newStudent: Student = {
         id: deterministicId,
@@ -478,10 +559,10 @@ export function reconcileSedRoster(
         platformStatus: 'parcial',
         attendanceRate: isNaoComp ? 65 : 100,
         timeline: [],
-        status: isTransfer ? 'transferred_school' : 'active',
-        archivedAt: isTransfer ? nowIso : undefined,
-        archivedReason: isTransfer ? `Importado da SED como "${row.sedSituation}".` : undefined,
-        schoolName: actor.school?.name || 'E.E. Professor Alcides dos Santos',
+        status: isTransfer ? 'transferred_school' : isNaoComp ? 'archived' : 'active',
+        archivedAt: isInactive ? nowIso : undefined,
+        archivedReason: isInactive ? `Importado da SED como "${row.sedSituation}".` : undefined,
+        schoolName: resolvedSchoolName,
         callNumber: row.callNumber,
         microsoftEmail: row.microsoftEmail,
         googleEmail: row.googleEmail,
@@ -502,11 +583,17 @@ export function reconcileSedRoster(
         key: deterministicId,
         kind,
         csvRow: row,
-        changesSummary: [
-          `Novo cadastro na turma ${normalizedTurma}`,
-          `Situação SED: ${row.sedSituation}`,
-          ...(row.callNumber !== undefined ? [`Nº ${row.callNumber}`] : []),
-        ],
+        changesSummary: isInactive
+          ? [
+              `Encaminhado ao Arquivo Permanente (${normalizedTurma})`,
+              `Situação SED: ${row.sedSituation} (fora da lista ativa)`,
+              ...(row.callNumber !== undefined ? [`Nº ${row.callNumber}`] : []),
+            ]
+          : [
+              `Novo cadastro na turma ${normalizedTurma}`,
+              `Situação SED: ${row.sedSituation}`,
+              ...(row.callNumber !== undefined ? [`Nº ${row.callNumber}`] : []),
+            ],
         nextStudentPreview: newStudent,
       });
       continue;
@@ -515,10 +602,15 @@ export function reconcileSedRoster(
     matchedStudentIds.add(matched.id);
 
     const wasArchived = matched.status === 'archived' || matched.status === 'transferred_school';
-    const wasDifferentTurma = matched.turma !== normalizedTurma;
+    const wasDifferentTurma = !areSameTurma(matched.turma, normalizedTurma);
     const targetIsTransfer = row.situationCategory === 'transferido';
     const targetIsNaoComp = row.situationCategory === 'nao_comparecimento';
-    const nextStatus: Student['status'] = targetIsTransfer ? 'transferred_school' : 'active';
+    const targetIsInactive = targetIsTransfer || targetIsNaoComp;
+    const nextStatus: Student['status'] = targetIsTransfer
+      ? 'transferred_school'
+      : targetIsNaoComp
+        ? 'archived'
+        : 'active';
 
     const changesSummary: string[] = [];
 
@@ -553,56 +645,116 @@ export function reconcileSedRoster(
     }
 
     const nextTransferHistory: StudentTransferRecord[] = [...(matched.transferHistory || [])];
+    const nextTimeline: TimelineEvent[] = [...(matched.timeline || [])];
     let kind: ReconciliationActionKind = 'unchanged';
+    const yearSuffix = targetSchoolYear ? ` (${targetSchoolYear})` : '';
 
-    if (targetIsTransfer) {
+    if (targetIsInactive) {
       if (!wasArchived) {
-        kind = 'transferred_out';
+        kind = targetIsTransfer ? 'transferred_out' : 'alert_nao_comparecimento';
         changesSummary.push(`Movido para Arquivo Permanente (${row.sedSituation})`);
         nextTransferHistory.unshift({
           id: `tr_sed_${Date.now()}_${matched.id.slice(-6)}`,
           date: todayDate,
           type: 'transferencia_escola',
           fromTurma: matched.turma,
-          justification: `Atualização via lista CSV da SED: ${row.sedSituation}. Histórico integral preservado.`,
+          schoolYear: targetSchoolYear,
+          justification: `Atualização via lista CSV da SED${yearSuffix}: ${row.sedSituation}. Histórico integral preservado.`,
           processedBy: actor.name,
           processedById: actor.id,
         });
-      } else if (wasDifferentTurma) {
-        changesSummary.push(`Turma de origem atualizada (${matched.turma} -> ${normalizedTurma})`);
+      } else {
+        if (wasDifferentTurma) {
+          changesSummary.push(`Turma de origem atualizada (${matched.turma} -> ${normalizedTurma})`);
+        }
+        if (wasDifferentTurma || matched.status !== nextStatus) {
+          kind = targetIsTransfer ? 'transferred_out' : 'alert_nao_comparecimento';
+        }
       }
     } else if (wasArchived) {
       kind = 'reactivated';
-      changesSummary.push(`Matrícula reativada na turma ${normalizedTurma} (histórico preservado)`);
+      changesSummary.push(`Matrícula reativada na turma ${normalizedTurma}${yearSuffix} (histórico preservado)`);
       nextTransferHistory.unshift({
         id: `tr_sed_${Date.now()}_${matched.id.slice(-6)}`,
         date: todayDate,
         type: 'reativacao',
         fromTurma: matched.turma,
         toTurma: normalizedTurma,
-        justification: `Retorno/reativação identificado na importação CSV da SED (${row.sedSituation}).`,
+        schoolYear: targetSchoolYear,
+        justification: `Retorno/reativação identificado na importação CSV da SED${yearSuffix} (${row.sedSituation}).`,
         processedBy: actor.name,
         processedById: actor.id,
       });
     } else if (wasDifferentTurma) {
-      kind = 'remanejamento';
-      changesSummary.push(`Remanejado de ${matched.turma} para ${normalizedTurma}`);
-      nextTransferHistory.unshift({
-        id: `tr_sed_${Date.now()}_${matched.id.slice(-6)}`,
-        date: todayDate,
-        type: 'remanejamento_turma',
-        fromTurma: matched.turma,
-        toTurma: normalizedTurma,
-        justification: `Alteração de turma detectada na importação CSV da SED (${row.sedSituation}).`,
-        processedBy: actor.name,
-        processedById: actor.id,
-      });
+      const fromScore = parseGradeProgressionScore(matched.turma);
+      const toScore = parseGradeProgressionScore(normalizedTurma);
+      const isGradePromotion = fromScore !== null && toScore !== null && toScore > fromScore;
+
+      if (isGradePromotion) {
+        kind = 'promocao_serie';
+        changesSummary.push(`Promovido de série/turma: ${matched.turma} -> ${normalizedTurma}${yearSuffix}`);
+        nextTransferHistory.unshift({
+          id: `tr_sed_${Date.now()}_${matched.id.slice(-6)}`,
+          date: todayDate,
+          type: 'promocao_serie',
+          fromTurma: matched.turma,
+          toTurma: normalizedTurma,
+          schoolYear: targetSchoolYear,
+          justification: `Promoção de ano/série via planilha CSV da SED${yearSuffix} (${row.sedSituation}). Histórico anterior preservado.`,
+          processedBy: actor.name,
+          processedById: actor.id,
+        });
+        if (recordTimelineMilestone) {
+          nextTimeline.unshift({
+            id: `ev_sed_prom_${Date.now()}_${matched.id.slice(-6)}`,
+            date: todayDate,
+            time: nowTime,
+            category: 'Intervenção',
+            eventType: 'registro_diario',
+            schoolYear: targetSchoolYear,
+            text: `[PROMOÇÃO DE SÉRIE] Estudante avançou de ${matched.turma} para ${normalizedTurma}${yearSuffix} via importação oficial da SED. Prontuário histórico preservado.`,
+            pedagogicalJustification: `Encaminhamento automático de virada de ano homologado por ${actor.name}.`,
+            createdBy: actor.name,
+            createdById: actor.id,
+            createdAt: nowIso,
+          });
+        }
+      } else {
+        kind = 'remanejamento';
+        changesSummary.push(`Remanejado / reenturmado: ${matched.turma} -> ${normalizedTurma}${yearSuffix}`);
+        nextTransferHistory.unshift({
+          id: `tr_sed_${Date.now()}_${matched.id.slice(-6)}`,
+          date: todayDate,
+          type: 'remanejamento_turma',
+          fromTurma: matched.turma,
+          toTurma: normalizedTurma,
+          schoolYear: targetSchoolYear,
+          justification: `Alteração/reenturmação de turma detectada na importação CSV da SED${yearSuffix} (${row.sedSituation}).`,
+          processedBy: actor.name,
+          processedById: actor.id,
+        });
+        if (recordTimelineMilestone) {
+          nextTimeline.unshift({
+            id: `ev_sed_rem_${Date.now()}_${matched.id.slice(-6)}`,
+            date: todayDate,
+            time: nowTime,
+            category: 'Intervenção',
+            eventType: 'registro_diario',
+            schoolYear: targetSchoolYear,
+            text: `[REENTURMAÇÃO] Estudante encaminhado de ${matched.turma} para ${normalizedTurma}${yearSuffix} via importação oficial da SED. Prontuário histórico preservado.`,
+            pedagogicalJustification: `Reenturmação registrada por ${actor.name}.`,
+            createdBy: actor.name,
+            createdById: actor.id,
+            createdAt: nowIso,
+          });
+        }
+      }
     }
 
-    if (kind === 'unchanged' && targetIsNaoComp && matched.sedSituation !== row.sedSituation) {
+    if (kind === 'unchanged' && targetIsNaoComp && (matched.sedSituation !== row.sedSituation || matched.status !== 'archived')) {
       kind = 'alert_nao_comparecimento';
     } else if (kind === 'unchanged' && changesSummary.length > 0) {
-      kind = targetIsNaoComp ? 'alert_nao_comparecimento' : 'update_active';
+      kind = targetIsTransfer ? 'transferred_out' : targetIsNaoComp ? 'alert_nao_comparecimento' : 'update_active';
     }
 
     // Preserve ALL existing pedagogical data (timeline, responsibles, specialNeeds, notes, metrics, platformStatus)
@@ -612,22 +764,25 @@ export function reconcileSedRoster(
       name: row.name,
       turma: normalizedTurma,
       birthDate: row.birthDate || matched.birthDate,
+      schoolName: canonicalizeSchoolName(resolvedSchoolName || matched.schoolName || actor.school?.name) || 'E.E. Professor Alcides dos Santos',
       callNumber: row.callNumber !== undefined ? row.callNumber : matched.callNumber,
       microsoftEmail: row.microsoftEmail || matched.microsoftEmail,
       googleEmail: row.googleEmail || matched.googleEmail,
       sedSituation: row.sedSituation,
       status: nextStatus,
-      archivedAt: targetIsTransfer ? matched.archivedAt || nowIso : undefined,
-      archivedReason: targetIsTransfer
+      archivedAt: targetIsInactive ? matched.archivedAt || nowIso : undefined,
+      archivedReason: targetIsInactive
         ? matched.archivedReason || `Importado da SED como "${row.sedSituation}".`
         : undefined,
       transferHistory: nextTransferHistory.length > 0 ? nextTransferHistory.slice(0, 50) : undefined,
-      timeline: [...(matched.timeline || [])],
+      timeline: nextTimeline,
+      updatedAt: nowIso,
     };
 
     if (kind === 'update_active') counts.updated++;
     if (kind === 'alert_nao_comparecimento') counts.naoComparecimentoAlerts++;
     if (kind === 'reactivated') counts.reactivated++;
+    if (kind === 'promocao_serie') counts.promocoesSerie++;
     if (kind === 'remanejamento') counts.remanejamentos++;
     if (kind === 'transferred_out') counts.transferredOut++;
     if (kind === 'unchanged') counts.unchanged++;
@@ -642,13 +797,13 @@ export function reconcileSedRoster(
     });
   }
 
-  // Detect students currently active in targetTurmaName that did NOT appear in the CSV
+  // Detect students currently active in targetTurmaName + targetSchoolName that did NOT appear in the CSV
   const missingFromCsv: MissingFromCsvStudent[] = existingStudents
     .filter(
       (st) =>
-        st.turma === normalizedTurma &&
-        st.status !== 'archived' &&
-        st.status !== 'transferred_school' &&
+        areSameTurma(st.turma, normalizedTurma) &&
+        isStudentInTargetSchool(st) &&
+        isStudentActiveInTurma(st) &&
         !matchedStudentIds.has(st.id)
     )
     .sort((a, b) => (a.callNumber ?? 9999) - (b.callNumber ?? 9999) || a.name.localeCompare(b.name, 'pt-BR'))
@@ -661,6 +816,8 @@ export function reconcileSedRoster(
 
   return {
     turmaName: normalizedTurma,
+    targetSchoolYear,
+    targetSchoolName: resolvedSchoolName,
     items,
     missingFromCsv,
     counts,
@@ -717,6 +874,7 @@ export function applySedReconciliation(
       sedSituation: 'Ausente da lista SED',
       transferHistory: nextTransferHistory,
       timeline: [...(prev.timeline || [])],
+      updatedAt: nowIso,
     };
 
     updatedById.set(archivedStudent.id, archivedStudent);

@@ -1,10 +1,17 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Student, Teacher, ClassObservation, MediaAttachmentRef } from '../types';
 import {
   BookOpen, Trash2, Paperclip,
   AlertCircle, Check, Users, ShieldAlert
 } from 'lucide-react';
 import { MediaCaptureToolbar } from './OfflineMediaGallery';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
+import {
+  areSameTurma,
+  dedupeTurmaNames,
+  getArchivedOnlyTurmaKeys,
+  normalizeTurmaText,
+} from '../utils/schoolDirectory';
 
 interface ClassObservationFormProps {
   students: Student[];
@@ -19,8 +26,35 @@ export default function ClassObservationForm({
   onSave, 
   onCancel 
 }: ClassObservationFormProps) {
+  const [turmasSyncTick, setTurmasSyncTick] = useState(0);
+
+  useEffect(() => {
+    const handleTurmasUpdated = () => setTurmasSyncTick((v) => v + 1);
+    window.addEventListener('edugestor_turmas_updated', handleTurmasUpdated);
+    return () => window.removeEventListener('edugestor_turmas_updated', handleTurmasUpdated);
+  }, []);
+
+  const turmaOptions = useMemo(() => {
+    const archivedKeys = getArchivedOnlyTurmaKeys(
+      teacher.school?.name,
+      teacher.role === 'super-admin'
+    );
+    return dedupeTurmaNames([
+      ...(teacher.turmas || []).filter((tm) => !archivedKeys.has(normalizeTurmaText(tm))),
+      ...students
+        .filter((s) => isStudentActiveInTurma(s) && s.turma && !archivedKeys.has(normalizeTurmaText(s.turma)))
+        .map((s) => s.turma),
+    ]);
+  }, [teacher.school?.name, teacher.role, JSON.stringify(teacher.turmas || []), students, turmasSyncTick]);
+
   // Form fields state
-  const [turma, setTurma] = useState<string>(teacher.turmas[0] || '6ºA');
+  const [turma, setTurma] = useState<string>(turmaOptions[0] || teacher.turmas[0] || '6ºA');
+
+  useEffect(() => {
+    if (turmaOptions.length > 0 && !turmaOptions.some((t) => areSameTurma(t, turma))) {
+      setTurma(turmaOptions[0]);
+    }
+  }, [turmaOptions, turma]);
   const [discipline, setDiscipline] = useState<string>(teacher.disciplines[0] || 'Língua Portuguesa');
   const [bimestre, setBimestre] = useState<string>('1º Bimestre');
   const [date, setDate] = useState<string>(new Date().toISOString().split('T')[0]);
@@ -42,8 +76,10 @@ export default function ClassObservationForm({
   const [validationError, setValidationError] = useState<string | null>(null);
   const fileAttachmentInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Filter students by selected class (turma)
-  const classStudents = students.filter(s => s.turma === turma);
+  // Filter active students by selected class (turma)
+  const classStudents = students.filter(
+    (s) => isStudentActiveInTurma(s) && areSameTurma(s.turma, turma)
+  );
 
   // Predefined options from pedagogical adendo
   const strengthOptions = [
@@ -173,7 +209,7 @@ export default function ClassObservationForm({
             }}
             className="w-full bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 focus:outline-hidden"
           >
-            {teacher.turmas.map(t => (
+            {turmaOptions.map(t => (
               <option key={t} value={t}>{t}</option>
             ))}
           </select>

@@ -26,6 +26,7 @@ import {
   isFirebaseReadyForSync,
 } from '../firebase';
 import { enqueueOfflineOperation } from '../offlineSync';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
 
 interface ConselhoViewProps {
   students: Student[];
@@ -43,8 +44,13 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
   // Observations State
   const [observations, setObservations] = useState<ClassObservation[]>([]);
 
+  const activeStudents = React.useMemo(
+    () => students.filter(isStudentActiveInTurma),
+    [students]
+  );
+
   // Individual Council report state (existing feature)
-  const [selectedStudentId, setSelectedStudentId] = useState<string>(students[0]?.id || '');
+  const [selectedStudentId, setSelectedStudentId] = useState<string>(activeStudents[0]?.id || '');
   const [bimestre, setBimestre] = useState<string>('1º Bimestre');
   const [disciplina, setDisciplina] = useState<string>(teacher.disciplines[0] || 'Língua Portuguesa');
   const [loadingIndividual, setLoadingIndividual] = useState<boolean>(false);
@@ -52,7 +58,7 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
   const [apiKeyErrorIndividual, setApiKeyErrorIndividual] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
 
-  const selectedStudent = students.find(s => s.id === selectedStudentId);
+  const selectedStudent = activeStudents.find(s => s.id === selectedStudentId) || activeStudents[0];
 
   // Initialize and load class observations from IndexedDB + localStorage + cloud events
   useEffect(() => {
@@ -135,16 +141,31 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
 
   // Save new Class Observation and run Student Association
   const handleSaveObservation = (newObs: ClassObservation) => {
-    const updatedObservations = [newObs, ...observations];
+    const obsWithSchool: ClassObservation = {
+      ...newObs,
+      schoolName: newObs.schoolName || teacher.school.name,
+    };
+    const updatedObservations = [obsWithSchool, ...observations];
     setObservations(updatedObservations);
     void saveClassObservationsToVault(updatedObservations);
 
+    let activeTeachersCtx: Teacher[] | undefined;
+    try {
+      const raw = localStorage.getItem('edugestor_active_users');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) activeTeachersCtx = parsed;
+      }
+    } catch {
+      // ignore active users read error
+    }
+
     if (isFirebaseReadyForSync()) {
-      saveClassObservationToFirestore(newObs).catch(() => {
-        enqueueOfflineOperation('save_class_observation', newObs, `Observação de turma ${newObs.turma}`);
+      saveClassObservationToFirestore(obsWithSchool, activeTeachersCtx).catch(() => {
+        enqueueOfflineOperation('save_class_observation', obsWithSchool, `Observação de turma ${obsWithSchool.turma}`);
       });
     } else {
-      enqueueOfflineOperation('save_class_observation', newObs, `Observação de turma ${newObs.turma}`);
+      enqueueOfflineOperation('save_class_observation', obsWithSchool, `Observação de turma ${obsWithSchool.turma}`);
     }
 
     // LGPD-aligned Individual Student Association!
@@ -372,7 +393,7 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
             {/* Sub-tab view render */}
             {obsSubTab === 'dashboard' && (
               <ClassDashboard 
-                students={students} 
+                students={activeStudents} 
                 teacher={teacher} 
                 observations={observations} 
                 onViewIntelligence={() => setObsSubTab('inteligencia')}
@@ -381,7 +402,7 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
 
             {obsSubTab === 'inteligencia' && (
               <PedagogicalIntelligencePanel
-                students={students}
+                students={activeStudents}
                 teacher={teacher}
                 observations={observations}
               />
@@ -389,7 +410,7 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
 
             {obsSubTab === 'novo' && (
               <ClassObservationForm 
-                students={students} 
+                students={activeStudents} 
                 teacher={teacher} 
                 onSave={handleSaveObservation} 
                 onCancel={() => setObsSubTab('dashboard')} 
@@ -483,7 +504,7 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
                 </p>
               </div>
               <select
-                value={selectedStudentId}
+                value={selectedStudent?.id || ''}
                 onChange={(e) => {
                   setSelectedStudentId(e.target.value);
                   setIndividualReport(null);
@@ -491,7 +512,7 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
                 }}
                 className="min-h-[42px] sm:w-80 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold focus:outline-hidden"
               >
-                {students.map((s) => (
+                {activeStudents.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name} ({s.turma} · Freq. {s.attendanceRate}%)
                   </option>
@@ -517,7 +538,7 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
               </div>
             ) : (
               <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-10 text-center text-slate-400 text-xs">
-                Nenhum estudante disponível para emissão de parecer.
+                Nenhum estudante ativo disponível para emissão de parecer.
               </div>
             )}
           </div>
@@ -525,7 +546,7 @@ export default function ConselhoView({ students, teacher, setStudents }: Conselh
 
         {activeTab === 'conselho-coletivo' && (
           <ClassCouncilColetivo 
-            students={students} 
+            students={activeStudents} 
             teacher={teacher} 
             observations={observations} 
           />

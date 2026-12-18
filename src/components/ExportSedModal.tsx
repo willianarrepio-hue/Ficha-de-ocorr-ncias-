@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { Student } from '../types';
 import { Download, FileSpreadsheet, FileText, CheckCircle2, X, Filter } from 'lucide-react';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
+import { areSameTurma, dedupeTurmaNames } from '../utils/schoolDirectory';
 
 interface ExportSedModalProps {
   students: Student[];
@@ -22,15 +24,23 @@ export default function ExportSedModal({
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedTurma(defaultTurma || 'todas');
+    }
+  }, [isOpen, defaultTurma]);
+
   if (!isOpen) return null;
 
-  // Extract unique turmas
-  const turmas = Array.from(new Set(students.map(s => s.turma))).sort();
+  const activeStudents = students.filter(isStudentActiveInTurma);
 
-  // Filter students based on selection
+  // Extract unique deduplicated active turmas
+  const turmas = dedupeTurmaNames(activeStudents.map(s => s.turma));
+
+  // Filter active students based on selection
   const filteredStudents = selectedTurma === 'todas'
-    ? students
-    : students.filter(s => s.turma === selectedTurma);
+    ? activeStudents
+    : activeStudents.filter(s => areSameTurma(s.turma, selectedTurma));
 
   const generateDataRows = () => {
     return filteredStudents.map(student => {

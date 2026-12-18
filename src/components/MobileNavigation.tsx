@@ -192,11 +192,11 @@ export default function MobileNavigation({
               </div>
             </div>
 
-            {/* Management Group (only shown for Gestao) */}
-            {isAdmin && managementItems.length > 0 && (
+            {/* Management / Autonomous School Group */}
+            {managementItems.length > 0 && (
               <div className="space-y-2">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 px-1">
-                  Gestão & Rede
+                  {isAdmin ? 'Gestão & Rede' : 'Minha Escola'}
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   {managementItems.map((item) => {
@@ -258,7 +258,7 @@ export default function MobileNavigation({
                   className="w-full min-h-[44px] flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-xs font-bold cursor-pointer"
                 >
                   <CloudOff className="w-4 h-4" />
-                  <span>Conectar Conta Google (Nuvem)</span>
+                  <span>Conectar Conta à Nuvem (1 clique)</span>
                 </button>
               )}
 

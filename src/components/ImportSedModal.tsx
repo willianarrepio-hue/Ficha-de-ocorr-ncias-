@@ -19,14 +19,34 @@ import {
   applySedReconciliation,
   canImportSedRoster,
   decodeSedCsvFile,
+  isStudentActiveInTurma,
   parseSedCsvText,
   reconcileSedRoster,
   ReconciliationItem,
   SedCsvParseResult,
   SedReconciliationSummary,
 } from '../utils/sedCsvImporter';
-import { isFirebaseReadyForSync, recordAuditLog, saveTurmaToFirestore } from '../firebase';
+import {
+  BOOTSTRAP_ADMIN_EMAIL,
+  isFirebaseReadyForSync,
+  reconcileSchoolAccessInFirestore,
+  recordAuditLog,
+  saveTurmaToFirestore,
+} from '../firebase';
 import { enqueueOfflineOperation } from '../offlineSync';
+import {
+  areSameTurma,
+  belongsToSchool,
+  canonicalizeSchoolName,
+  dedupeTurmaNames,
+  deduplicateTurmas,
+  DEFAULT_SCHOOL_NAME,
+  findCanonicalSchoolByIdOrName,
+  getArchivedOnlyTurmaKeys,
+  getSchoolDirectory,
+  normalizeSchoolText,
+  normalizeTurmaText,
+} from '../utils/schoolDirectory';
 
 interface ImportSedModalProps {
   isOpen: boolean;
@@ -38,12 +58,12 @@ interface ImportSedModalProps {
 }
 
 type WizardStep = 'select_turma' | 'upload_csv' | 'preview_diff';
-type PreviewFilter = 'changes' | 'nao_comparecimento' | 'transferred' | 'missing' | 'all';
+type PreviewFilter = 'changes' | 'promocoes' | 'nao_comparecimento' | 'transferred' | 'missing' | 'all';
 
 function loadSavedTurmas(): TurmaData[] {
   try {
     const raw = localStorage.getItem('edugestor_turmas');
-    if (raw) return JSON.parse(raw);
+    if (raw) return deduplicateTurmas(JSON.parse(raw));
   } catch {
     // ignore parse failure
   }
@@ -60,7 +80,7 @@ function getKindBadge(kind: ReconciliationItem['kind']): { label: string; cls: s
     case 'new_nao_comparecimento':
     case 'alert_nao_comparecimento':
       return {
-        label: 'Alerta · Não Comparecimento',
+        label: 'Arquivo · Não Comparecimento',
         cls: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
       };
     case 'new_transferred':
@@ -73,6 +93,11 @@ function getKindBadge(kind: ReconciliationItem['kind']): { label: string; cls: s
       return {
         label: 'Reativado na Turma',
         cls: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800',
+      };
+    case 'promocao_serie':
+      return {
+        label: 'Promovido de Série',
+        cls: 'bg-teal-50 text-teal-800 border-teal-200 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-800',
       };
     case 'remanejamento':
       return {
@@ -106,6 +131,11 @@ export default function ImportSedModal({
   const [selectedTurma, setSelectedTurma] = useState<string>('');
   const [newTurmaName, setNewTurmaName] = useState<string>('');
   const [newTurmaYear, setNewTurmaYear] = useState<string>('2026');
+  const [targetSchoolYear, setTargetSchoolYear] = useState<string>('2026');
+  const [targetSchoolName, setTargetSchoolName] = useState<string>(
+    () => teacher.school?.name || 'E.E. Professor Alcides dos Santos'
+  );
+  const [recordTimelineMilestone, setRecordTimelineMilestone] = useState<boolean>(true);
 
   const [fileName, setFileName] = useState<string>('');
   const [isParsing, setIsParsing] = useState<boolean>(false);
@@ -116,15 +146,118 @@ export default function ImportSedModal({
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('changes');
   const [isApplying, setIsApplying] = useState<boolean>(false);
 
-  const availableTurmas = useMemo(() => {
-    const saved = loadSavedTurmas();
-    const activeNames = saved.filter((t) => t.status === 'active').map((t) => t.name);
-    const fromStudents = students.map((s) => s.turma).filter(Boolean);
-    const unique = Array.from(new Set([...activeNames, ...fromStudents])).sort((a, b) =>
-      a.localeCompare(b, 'pt-BR')
+  const isSuperAdmin =
+    teacher.role === 'super-admin' ||
+    teacher.email?.toLowerCase().trim() === BOOTSTRAP_ADMIN_EMAIL;
+
+  const availableSchools = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; diretoriaEnsino: string; label: string }>();
+    const directory = getSchoolDirectory();
+
+    const registerCatalogEntry = (entry: { id: string; name: string; diretoriaEnsino: string }) => {
+      if (!entry?.id || !entry?.name) return;
+      if (!map.has(entry.id)) {
+        map.set(entry.id, {
+          id: entry.id,
+          name: entry.name,
+          diretoriaEnsino: entry.diretoriaEnsino,
+          label: entry.diretoriaEnsino
+            ? `${entry.name} (DE ${entry.diretoriaEnsino})`
+            : entry.name,
+        });
+      }
+    };
+
+    for (const entry of directory) {
+      registerCatalogEntry(entry);
+    }
+
+    const ensureSchoolNameIncluded = (rawName?: string, rawDir?: string, rawId?: string) => {
+      const clean = canonicalizeSchoolName(rawName);
+      if (!clean) return;
+      const matched = findCanonicalSchoolByIdOrName({
+        schoolId: rawId,
+        schoolName: clean,
+        diretoriaEnsino: rawDir,
+        catalog: directory,
+      });
+      if (matched) {
+        registerCatalogEntry(matched);
+      } else {
+        const fallbackId = rawId || `unlisted_${normalizeSchoolText(clean).replace(/[^a-z0-9]+/g, '_')}`;
+        if (!Array.from(map.values()).some((m) => normalizeSchoolText(m.name) === normalizeSchoolText(clean))) {
+          registerCatalogEntry({
+            id: fallbackId,
+            name: clean,
+            diretoriaEnsino: rawDir || '',
+          });
+        }
+      }
+    };
+
+    for (const t of loadSavedTurmas()) ensureSchoolNameIncluded(t.schoolName);
+    for (const st of students) ensureSchoolNameIncluded(st.schoolName);
+    ensureSchoolNameIncluded(teacher.school?.name, teacher.school?.diretoriaEnsino, teacher.schoolId);
+
+    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'));
+  }, [students, teacher.school?.name, teacher.school?.diretoriaEnsino, teacher.schoolId, isOpen]);
+
+  const selectedSchoolOption = useMemo(() => {
+    const candidateName = isSuperAdmin ? targetSchoolName : teacher.school?.name || targetSchoolName;
+    const canonicalCandidate = canonicalizeSchoolName(candidateName) || DEFAULT_SCHOOL_NAME;
+    return (
+      availableSchools.find((sc) => normalizeSchoolText(sc.name) === normalizeSchoolText(canonicalCandidate)) ||
+      availableSchools[0]
     );
-    return unique;
-  }, [students, isOpen]);
+  }, [availableSchools, isSuperAdmin, targetSchoolName, teacher.school?.name]);
+
+  const resolvedTargetSchool =
+    selectedSchoolOption?.name ||
+    canonicalizeSchoolName(isSuperAdmin ? targetSchoolName : teacher.school?.name || targetSchoolName) ||
+    DEFAULT_SCHOOL_NAME;
+
+  const isRecordInTargetSchool = (recordSchoolName?: string) =>
+    belongsToSchool(recordSchoolName, resolvedTargetSchool);
+
+  const getTurmasForSchool = (schoolNameCandidate: string) => {
+    const matchesSchool = (rs?: string) => belongsToSchool(rs, schoolNameCandidate);
+    const archivedKeys = getArchivedOnlyTurmaKeys(schoolNameCandidate, false);
+    const activeNames = loadSavedTurmas()
+      .filter((t) => t.status === 'active' && matchesSchool(t.schoolName))
+      .map((t) => t.name);
+    const fromStudents = students
+      .filter(
+        (s) =>
+          matchesSchool(s.schoolName) &&
+          isStudentActiveInTurma(s) &&
+          s.turma &&
+          !archivedKeys.has(normalizeTurmaText(s.turma))
+      )
+      .map((s) => s.turma)
+      .filter(Boolean);
+    return dedupeTurmaNames([...activeNames, ...fromStudents]);
+  };
+
+  const availableTurmas = useMemo(() => {
+    return getTurmasForSchool(resolvedTargetSchool);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [students, isOpen, resolvedTargetSchool]);
+
+  const handleSelectTargetSchool = (nextSchoolIdOrName: string) => {
+    const matchedOpt = availableSchools.find(
+      (sc) => sc.id === nextSchoolIdOrName || normalizeSchoolText(sc.name) === normalizeSchoolText(nextSchoolIdOrName)
+    );
+    const canonicalNext = matchedOpt?.name || canonicalizeSchoolName(nextSchoolIdOrName) || nextSchoolIdOrName;
+    setTargetSchoolName(canonicalNext);
+    const nextTurmas = getTurmasForSchool(canonicalNext);
+    if (nextTurmas.length > 0) {
+      setTurmaMode('existing');
+      setSelectedTurma(nextTurmas[0]);
+    } else {
+      setTurmaMode('new');
+      setSelectedTurma('');
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -136,17 +269,37 @@ export default function ImportSedModal({
     setArchiveMissingIds(new Set());
     setPreviewFilter('changes');
     setIsApplying(false);
+    setRecordTimelineMilestone(true);
 
+    const matchedTeacherCatalog = findCanonicalSchoolByIdOrName({
+      schoolId: teacher.schoolId,
+      schoolName: teacher.school?.name,
+      diretoriaEnsino: teacher.school?.diretoriaEnsino,
+    });
+    const initialSchool = matchedTeacherCatalog?.name || canonicalizeSchoolName(teacher.school?.name) || DEFAULT_SCHOOL_NAME;
+    setTargetSchoolName(initialSchool);
+    const initialTurmas = getTurmasForSchool(initialSchool);
+
+    const savedTurmas = loadSavedTurmas();
+    let initialTurma = '';
     if (defaultTurma && defaultTurma !== 'Todas' && defaultTurma !== 'todas') {
       setTurmaMode('existing');
       setSelectedTurma(defaultTurma);
-    } else if (availableTurmas.length > 0) {
+      initialTurma = defaultTurma;
+    } else if (initialTurmas.length > 0) {
       setTurmaMode('existing');
-      setSelectedTurma(availableTurmas[0]);
+      setSelectedTurma(initialTurmas[0]);
+      initialTurma = initialTurmas[0];
     } else {
       setTurmaMode('new');
       setSelectedTurma('');
     }
+    const matchedT = savedTurmas.find(
+      (t) => areSameTurma(t.name, initialTurma) && belongsToSchool(t.schoolName, initialSchool)
+    );
+    const baseYear = matchedT?.year || String(new Date().getFullYear());
+    setTargetSchoolYear(baseYear);
+    setNewTurmaYear(baseYear);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, defaultTurma]);
 
@@ -155,6 +308,10 @@ export default function ImportSedModal({
     switch (previewFilter) {
       case 'changes':
         return reconciliation.items.filter((i) => i.kind !== 'unchanged');
+      case 'promocoes':
+        return reconciliation.items.filter(
+          (i) => i.kind === 'promocao_serie' || i.kind === 'remanejamento'
+        );
       case 'nao_comparecimento':
         return reconciliation.items.filter(
           (i) => i.kind === 'new_nao_comparecimento' || i.kind === 'alert_nao_comparecimento'
@@ -178,7 +335,10 @@ export default function ImportSedModal({
     turmaMode === 'new' ? newTurmaName.trim().toUpperCase() : selectedTurma.trim();
 
   const existingInSelectedTurma = students.filter(
-    (s) => s.turma === resolvedTurmaName && s.status !== 'archived' && s.status !== 'transferred_school'
+    (s) =>
+      areSameTurma(s.turma, resolvedTurmaName) &&
+      isRecordInTargetSchool(s.schoolName) &&
+      isStudentActiveInTurma(s)
   ).length;
 
   const handleConfirmTurmaStep = (e: React.FormEvent) => {
@@ -200,7 +360,13 @@ export default function ImportSedModal({
     try {
       const text = await decodeSedCsvFile(file);
       const parsed = parseSedCsvText(text);
-      const summary = reconcileSedRoster(parsed.rows, students, resolvedTurmaName, teacher);
+      const effectiveYear =
+        (turmaMode === 'new' ? newTurmaYear : targetSchoolYear).trim() || parsed.schoolYear || '2026';
+      const summary = reconcileSedRoster(parsed.rows, students, resolvedTurmaName, teacher, {
+        targetSchoolYear: effectiveYear,
+        recordTimelineMilestone,
+        targetSchoolName: resolvedTargetSchool,
+      });
 
       setParseResult(parsed);
       setReconciliation(summary);
@@ -213,6 +379,7 @@ export default function ImportSedModal({
           summary.counts.updated +
           summary.counts.naoComparecimentoAlerts +
           summary.counts.reactivated +
+          summary.counts.promocoesSerie +
           summary.counts.remanejamentos +
           summary.counts.transferredOut >
         0;
@@ -256,32 +423,74 @@ export default function ImportSedModal({
     setIsApplying(true);
 
     try {
-      // Ensure new turma exists in localStorage & Firestore if created on the fly
+      // Ensure new turma exists in localStorage & Firestore if created on the fly, or update target ano letivo
       const savedTurmas = loadSavedTurmas();
-      const turmaAlreadyExists = savedTurmas.some(
-        (t) => t.name.toLowerCase() === resolvedTurmaName.toLowerCase()
+      const resolvedYear =
+        (turmaMode === 'new' ? newTurmaYear : targetSchoolYear).trim() ||
+        parseResult.schoolYear ||
+        '2026';
+      let activeTeachersList: Teacher[] = [];
+      try {
+        const rawActive = localStorage.getItem('edugestor_active_users');
+        if (rawActive) activeTeachersList = JSON.parse(rawActive);
+      } catch {
+        // ignore active users read error
+      }
+
+      const existingTurmaIdx = savedTurmas.findIndex(
+        (t) =>
+          areSameTurma(t.name, resolvedTurmaName) &&
+          isRecordInTargetSchool(t.schoolName)
       );
-      if (!turmaAlreadyExists) {
+
+      if (existingTurmaIdx === -1) {
         const createdTurma: TurmaData = {
           id: `t_${Date.now()}`,
           name: resolvedTurmaName,
-          year: parseResult.schoolYear || newTurmaYear || '2026',
+          year: resolvedYear,
           status: 'active',
           teachers: teacher.role === 'professor' ? [teacher.name] : [],
           disciplines: [],
           createdAt: new Date().toISOString(),
-          schoolName: teacher.school?.name,
+          schoolName: resolvedTargetSchool,
         };
         const updatedTurmas = [...savedTurmas, createdTurma];
         localStorage.setItem('edugestor_turmas', JSON.stringify(updatedTurmas));
         window.dispatchEvent(new CustomEvent('edugestor_turmas_updated', { detail: updatedTurmas }));
 
         if (isFirebaseReadyForSync()) {
-          saveTurmaToFirestore(createdTurma).catch(() => {
+          saveTurmaToFirestore(createdTurma, activeTeachersList).catch(() => {
             enqueueOfflineOperation('save_turma', createdTurma, `Turma ${createdTurma.name}`);
           });
         } else {
           enqueueOfflineOperation('save_turma', createdTurma, `Turma ${createdTurma.name}`);
+        }
+      } else {
+        const currentTurma = savedTurmas[existingTurmaIdx];
+        const canonExistingSchool = canonicalizeSchoolName(currentTurma.schoolName);
+        if (
+          currentTurma.status !== 'active' ||
+          currentTurma.year !== resolvedYear ||
+          !currentTurma.schoolName ||
+          canonExistingSchool !== currentTurma.schoolName
+        ) {
+          const updatedExisting: TurmaData = {
+            ...currentTurma,
+            year: resolvedYear,
+            status: 'active',
+            schoolName: canonExistingSchool || resolvedTargetSchool,
+          };
+          const updatedTurmas = savedTurmas.map((t, idx) => (idx === existingTurmaIdx ? updatedExisting : t));
+          localStorage.setItem('edugestor_turmas', JSON.stringify(updatedTurmas));
+          window.dispatchEvent(new CustomEvent('edugestor_turmas_updated', { detail: updatedTurmas }));
+
+          if (isFirebaseReadyForSync()) {
+            saveTurmaToFirestore(updatedExisting, activeTeachersList).catch(() => {
+              enqueueOfflineOperation('save_turma', updatedExisting, `Ano letivo da turma ${updatedExisting.name}`);
+            });
+          } else {
+            enqueueOfflineOperation('save_turma', updatedExisting, `Ano letivo da turma ${updatedExisting.name}`);
+          }
         }
       }
 
@@ -291,6 +500,7 @@ export default function ImportSedModal({
         reconciliation.counts.newActive +
         reconciliation.counts.newNaoComparecimento +
         reconciliation.counts.newTransferred;
+      const totalPromoted = reconciliation.counts.promocoesSerie;
       const totalUpdated =
         reconciliation.counts.updated +
         reconciliation.counts.naoComparecimentoAlerts +
@@ -299,8 +509,8 @@ export default function ImportSedModal({
         reconciliation.counts.transferredOut;
 
       const summaryText =
-        `Importação SED (${resolvedTurmaName}) concluída: ` +
-        `${totalNew} novo(s), ${totalUpdated} atualizado(s), ` +
+        `Importação SED (${resolvedTurmaName} · ${resolvedTargetSchool} · ${resolvedYear}) concluída: ` +
+        `${totalPromoted} promovido(s) de série, ${totalNew} novo(s), ${totalUpdated} atualizado(s)/remanejado(s), ` +
         `${result.archivedMissingCount} ausente(s) arquivado(s). Histórico preservado.`;
 
       recordAuditLog({
@@ -309,10 +519,21 @@ export default function ImportSedModal({
         userName: teacher.name,
         userRole: teacher.role,
         details: `${summaryText} Arquivo: ${fileName}. Duplicidades resolvidas: ${parseResult.duplicatesResolved.length}.`,
-        schoolName: teacher.school.name,
+        schoolName: resolvedTargetSchool,
       });
 
       onApplyImport(result.nextStudents, result.changedStudents, summaryText);
+      if (isFirebaseReadyForSync()) {
+        const teachersCtx = activeTeachersList.length > 0 ? activeTeachersList : undefined;
+        setTimeout(() => {
+          void reconcileSchoolAccessInFirestore({
+            targetSchoolName: resolvedTargetSchool,
+            affectedTurmas: [resolvedTurmaName],
+            teachersContext: teachersCtx,
+            syncUsersDocs: false,
+          }).catch(() => {});
+        }, 500);
+      }
       onClose();
     } finally {
       setIsApplying(false);
@@ -424,6 +645,32 @@ export default function ImportSedModal({
                 </div>
               </div>
 
+              {isSuperAdmin && (
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <label
+                    htmlFor="import-sed-target-school"
+                    className="block text-xs font-bold text-slate-800 dark:text-slate-100"
+                  >
+                    Escola de Destino (SuperAdmin)
+                  </label>
+                  <select
+                    id="import-sed-target-school"
+                    value={selectedSchoolOption?.id || ''}
+                    onChange={(e) => handleSelectTargetSchool(e.target.value)}
+                    className="w-full min-h-[42px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 text-xs font-semibold text-slate-900 dark:text-white cursor-pointer"
+                  >
+                    {availableSchools.map((sc) => (
+                      <option key={sc.id} value={sc.id}>
+                        {sc.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Os estudantes e a turma criados ou atualizados neste envio ficarão vinculados diretamente à unidade selecionada acima.
+                  </p>
+                </div>
+              )}
+
               {/* Mode toggle */}
               <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl w-fit">
                 <button
@@ -454,15 +701,21 @@ export default function ImportSedModal({
               {turmaMode === 'existing' ? (
                 <div className="space-y-3">
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                    Escolha a turma da escola
+                    Escolha a turma de {resolvedTargetSchool}
                   </label>
+                  {availableTurmas.length === 0 ? (
+                    <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
+                      Ainda não há turmas cadastradas em <strong>{resolvedTargetSchool}</strong>. Use a aba{' '}
+                      <strong>Nova Turma</strong> ao lado para criar e importar a primeira turma dessa escola.
+                    </div>
+                  ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {availableTurmas.map((tName) => {
                       const activeCount = students.filter(
                         (s) =>
-                          s.turma === tName &&
-                          s.status !== 'archived' &&
-                          s.status !== 'transferred_school'
+                          areSameTurma(s.turma, tName) &&
+                          isRecordInTargetSchool(s.schoolName) &&
+                          isStudentActiveInTurma(s)
                       ).length;
                       const isSel = selectedTurma === tName;
                       return (
@@ -484,13 +737,43 @@ export default function ImportSedModal({
                       );
                     })}
                   </div>
+                  )}
 
                   {resolvedTurmaName && (
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Ao enviar o CSV para <strong className="text-slate-800 dark:text-slate-200">{resolvedTurmaName}</strong>, os dados serão confrontados com os{' '}
-                      <strong className="tabular-nums">{existingInSelectedTurma}</strong> prontuário(s) ativo(s) atuais sem apagar ocorrências ou históricos.
+                      Ao enviar o CSV para <strong className="text-slate-800 dark:text-slate-200">{resolvedTurmaName}</strong>, estudantes vindos de turmas/séries anteriores (ex.: 6ºA → 7ºA, 7ºB ou 6ºB) serão identificados pelo RA e promovidos ou reenturmados com todo o prontuário preservado. Atualmente há{' '}
+                      <strong className="tabular-nums">{existingInSelectedTurma}</strong> prontuário(s) ativo(s) nesta turma.
                     </p>
                   )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                        Ano Letivo de Destino (Virada de Ano)
+                      </label>
+                      <select
+                        value={targetSchoolYear}
+                        onChange={(e) => setTargetSchoolYear(e.target.value)}
+                        className="w-full min-h-[42px] bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 text-xs font-mono font-bold text-slate-900 dark:text-white cursor-pointer"
+                      >
+                        <option value="2025">2025</option>
+                        <option value="2026">2026</option>
+                        <option value="2027">2027</option>
+                        <option value="2028">2028</option>
+                      </select>
+                    </div>
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 cursor-pointer self-end min-h-[42px]">
+                      <input
+                        type="checkbox"
+                        checked={recordTimelineMilestone}
+                        onChange={(e) => setRecordTimelineMilestone(e.target.checked)}
+                        className="w-4 h-4 rounded accent-blue-600 mt-0.5 shrink-0"
+                      />
+                      <span className="text-[11px] text-slate-700 dark:text-slate-300 leading-snug">
+                        Registrar marco de promoção/reenturmação na linha do tempo do aluno
+                      </span>
+                    </label>
+                  </div>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -620,7 +903,13 @@ export default function ImportSedModal({
               </div>
 
               {/* Tabular Stats Strip */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2.5">
+                <div className="p-3 rounded-xl border border-teal-200 dark:border-teal-900/60 bg-teal-50/40 dark:bg-teal-950/20">
+                  <p className="text-[11px] font-semibold text-teal-800 dark:text-teal-300">Promovidos Série</p>
+                  <p className="text-lg font-bold font-mono tabular-nums text-teal-700 dark:text-teal-300">
+                    {reconciliation.counts.promocoesSerie}
+                  </p>
+                </div>
                 <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/50">
                   <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Novos Ativos</p>
                   <p className="text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
@@ -628,7 +917,7 @@ export default function ImportSedModal({
                   </p>
                 </div>
                 <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/50">
-                  <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Atualizados</p>
+                  <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Remanej. / Atual.</p>
                   <p className="text-lg font-bold font-mono tabular-nums text-blue-600 dark:text-blue-400">
                     {reconciliation.counts.updated + reconciliation.counts.reactivated + reconciliation.counts.remanejamentos}
                   </p>
@@ -693,6 +982,19 @@ export default function ImportSedModal({
                 >
                   Com Alterações ({reconciliation.items.filter((i) => i.kind !== 'unchanged').length})
                 </button>
+                {reconciliation.counts.promocoesSerie + reconciliation.counts.remanejamentos > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewFilter('promocoes')}
+                    className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                      previewFilter === 'promocoes'
+                        ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Promovidos / Reenturmados ({reconciliation.counts.promocoesSerie + reconciliation.counts.remanejamentos})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setPreviewFilter('nao_comparecimento')}
@@ -753,7 +1055,7 @@ export default function ImportSedModal({
                         </span>
                       </h4>
                       <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
-                        Marque apenas quem deve ir para o Arquivo Permanente. Todo o histórico e ocorrências serão preservados.
+                        Se você estiver fazendo a virada de ano e ainda for importar os CSVs das séries seguintes, mantenha os alunos ativos até concluir as turmas de destino. Marque apenas quem já saiu da escola.
                       </p>
                     </div>
                     <div className="flex items-center gap-2">

@@ -17,7 +17,8 @@ import {
   MicOff,
   Users,
   User,
-  Square
+  Square,
+  X
 } from 'lucide-react';
 import {
   PEDAGOGICAL_TAGS,
@@ -29,6 +30,14 @@ import {
 import { postAiWithTimeout } from '../utils/aiClient';
 import { blobToBase64, saveMediaBlob } from '../utils/offlineMediaVault';
 import { MediaCaptureToolbar } from './OfflineMediaGallery';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
+import StudentAvatar from './StudentAvatar';
+import {
+  areSameTurma,
+  dedupeTurmaNames,
+  getArchivedOnlyTurmaKeys,
+  normalizeTurmaText,
+} from '../utils/schoolDirectory';
 
 interface RegistroRapidoViewProps {
   students: Student[];
@@ -46,32 +55,78 @@ export default function RegistroRapidoView({
   teacher
 }: RegistroRapidoViewProps) {
   const activeStudents = useMemo(
-    () => students.filter((s) => s.status !== 'transferred_school' && s.status !== 'archived'),
+    () => students.filter(isStudentActiveInTurma),
     [students]
   );
 
-  const allTurmas = useMemo(
-    () => Array.from(new Set(activeStudents.map((s) => s.turma))).sort(),
-    [activeStudents]
-  );
+  const isSuperAdmin =
+    teacher.role === 'super-admin' ||
+    teacher.email?.toLowerCase().trim() === 'willian.arrepio@gmail.com';
+
+  const [turmasSyncTick, setTurmasSyncTick] = useState(0);
+
+  useEffect(() => {
+    const handleTurmasUpdated = () => setTurmasSyncTick((v) => v + 1);
+    window.addEventListener('edugestor_turmas_updated', handleTurmasUpdated);
+    window.addEventListener('edugestor_active_users_updated', handleTurmasUpdated);
+    return () => {
+      window.removeEventListener('edugestor_turmas_updated', handleTurmasUpdated);
+      window.removeEventListener('edugestor_active_users_updated', handleTurmasUpdated);
+    };
+  }, []);
+
+  const allTurmas = useMemo(() => {
+    const archivedKeys = getArchivedOnlyTurmaKeys(teacher.school?.name, isSuperAdmin);
+    const assignedTurmaNames = (teacher.turmas || []).filter(
+      (t) => Boolean(t) && !archivedKeys.has(normalizeTurmaText(t))
+    );
+    const activeTurmaNames = activeStudents
+      .map((s) => s.turma)
+      .filter((t) => Boolean(t) && !archivedKeys.has(normalizeTurmaText(t)));
+    return dedupeTurmaNames([...assignedTurmaNames, ...activeTurmaNames]);
+  }, [activeStudents, teacher.school?.name, JSON.stringify(teacher.turmas || []), isSuperAdmin, turmasSyncTick]);
 
   const [selectedTurma, setSelectedTurma] = useState<string>(() => {
-    if (preSelectedStudent) return preSelectedStudent.turma;
-    return activeStudents[0]?.turma || students[0]?.turma || '6ºA';
+    if (preSelectedStudent && isStudentActiveInTurma(preSelectedStudent)) {
+      return preSelectedStudent.turma;
+    }
+    return allTurmas[0] || activeStudents[0]?.turma || teacher.turmas?.[0] || '6ºA';
   });
+
+  useEffect(() => {
+    if (allTurmas.length > 0 && !allTurmas.some((t) => areSameTurma(t, selectedTurma))) {
+      setSelectedTurma(allTurmas[0]);
+    }
+  }, [allTurmas, selectedTurma]);
 
   const [studentFilterText, setStudentFilterText] = useState<string>('');
   const [batchMode, setBatchMode] = useState<boolean>(false);
   const [batchStudentIds, setBatchStudentIds] = useState<string[]>([]);
 
+  const turmaCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    allTurmas.forEach((t) => {
+      counts[t] = activeStudents.filter((s) => areSameTurma(s.turma, t)).length;
+    });
+    return counts;
+  }, [activeStudents, allTurmas]);
+
   const filteredStudents = useMemo(() => {
+    const q = studentFilterText.trim().toLowerCase();
+    const qDigits = q.replace(/^[#ºn°.\s]+/i, '');
     return activeStudents
       .filter((s) => {
-        const matchesTurma = !selectedTurma || s.turma === selectedTurma;
+        const matchesTurma = !selectedTurma || areSameTurma(s.turma, selectedTurma);
         if (!matchesTurma) return false;
-        if (!studentFilterText.trim()) return true;
-        const q = studentFilterText.toLowerCase();
-        return s.name.toLowerCase().includes(q) || s.ra.toLowerCase().includes(q);
+        if (!q) return true;
+        const matchesName = s.name.toLowerCase().includes(q);
+        const matchesRa = (s.ra || '').toLowerCase().includes(q);
+        const callStr = s.callNumber != null ? String(s.callNumber) : '';
+        const paddedCall = s.callNumber != null ? String(s.callNumber).padStart(2, '0') : '';
+        const matchesCall =
+          qDigits.length > 0 &&
+          (callStr === qDigits || paddedCall === qDigits || callStr.startsWith(qDigits));
+        return matchesName || matchesRa || matchesCall;
       })
       .sort((a, b) => {
         const ca = a.callNumber ?? 9999;
@@ -82,7 +137,9 @@ export default function RegistroRapidoView({
   }, [activeStudents, selectedTurma, studentFilterText]);
 
   const [selectedStudentId, setSelectedStudentId] = useState<string>(() => {
-    if (preSelectedStudent) return preSelectedStudent.id;
+    if (preSelectedStudent && isStudentActiveInTurma(preSelectedStudent)) {
+      return preSelectedStudent.id;
+    }
     return filteredStudents[0]?.id || activeStudents[0]?.id || '';
   });
 
@@ -142,9 +199,16 @@ export default function RegistroRapidoView({
   });
 
   useEffect(() => {
-    if (preSelectedStudent) {
+    if ((!preSelectedStudent || !isStudentActiveInTurma(preSelectedStudent)) && allTurmas.length > 0 && !allTurmas.some((t) => areSameTurma(t, selectedTurma))) {
+      setSelectedTurma(allTurmas[0]);
+    }
+  }, [allTurmas, selectedTurma, preSelectedStudent]);
+
+  useEffect(() => {
+    if (preSelectedStudent && isStudentActiveInTurma(preSelectedStudent)) {
       setBatchMode(false);
-      setSelectedTurma(preSelectedStudent.turma);
+      const canonicalTurma = allTurmas.find((t) => areSameTurma(t, preSelectedStudent.turma)) || preSelectedStudent.turma;
+      setSelectedTurma(canonicalTurma);
       setSelectedStudentId(preSelectedStudent.id);
       if (preSelectedStudent.platformStatus) {
         setPlatformStatus(preSelectedStudent.platformStatus);
@@ -183,7 +247,7 @@ export default function RegistroRapidoView({
 
   const handleTurmaChange = (turma: string) => {
     setSelectedTurma(turma);
-    const inTurma = activeStudents.filter((s) => s.turma === turma);
+    const inTurma = activeStudents.filter((s) => areSameTurma(s.turma, turma));
     if (inTurma.length > 0) {
       setSelectedStudentId(inTurma[0].id);
     }
@@ -220,7 +284,12 @@ export default function RegistroRapidoView({
 
   const handleAddQuickPhrase = (phrase: string, suggestedTag?: string) => {
     setInlineNotice(null);
-    setEntryText((prev) => (!prev.trim() ? phrase : `${prev.trim()} ${phrase}`));
+    setEntryText((prev) => {
+      const current = prev.trim();
+      if (!current) return phrase;
+      if (current.includes(phrase)) return current; // Evita duplicar se ja foi clicado
+      return `${current} ${phrase}`;
+    });
     if (suggestedTag && !selectedTags.includes(suggestedTag)) {
       setSelectedTags((prev) => [...prev, suggestedTag]);
     }
@@ -703,113 +772,152 @@ export default function RegistroRapidoView({
                   </button>
                 </>
               )}
-              <div className="relative w-full sm:w-52">
+              <div className="relative w-full sm:w-64">
                 <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
                   value={studentFilterText}
                   onChange={(e) => setStudentFilterText(e.target.value)}
-                  placeholder="Filtrar aluno por nome..."
-                  className="w-full min-h-[38px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl pl-8 pr-3 text-xs text-slate-800 dark:text-slate-100 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                  placeholder="Nome, nº chamada ou RA..."
+                  className="w-full min-h-[38px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl pl-8 pr-8 text-xs text-slate-800 dark:text-slate-100 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
                 />
+                {studentFilterText.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setStudentFilterText('')}
+                    title="Limpar busca"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
           </div>
 
-          {/* Horizontal Scrollable Turma Chips */}
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
-            {allTurmas.map((turma) => {
-              const active = selectedTurma === turma;
-              return (
-                <button
-                  key={turma}
-                  type="button"
-                  onClick={() => handleTurmaChange(turma)}
-                  className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold shrink-0 whitespace-nowrap border transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                      : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  {turma}
-                </button>
-              );
-            })}
-          </div>
+          {/* Ascending Clickable Turma Card Grid */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                Selecione a Turma ({allTurmas.length})
+              </span>
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                Exibindo {filteredStudents.length} de {turmaCounts[selectedTurma] || 0} aluno(s)
+              </span>
+            </div>
 
-          {/* 1-Tap Horizontal Student Strip (Single or Multi-select in Batch Mode) */}
-          <div className={batchMode ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto pr-1' : 'flex items-stretch gap-2 overflow-x-auto no-scrollbar pb-1'}>
-            {filteredStudents.map((s) => {
-              const isSelected = batchMode
-                ? batchStudentIds.includes(s.id)
-                : s.id === selectedStudentId;
-              const risk = calculateStudentDropoutRisk(s);
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => (batchMode ? toggleBatchStudent(s.id) : setSelectedStudentId(s.id))}
-                  className={`min-h-[56px] ${batchMode ? 'w-full' : 'min-w-[162px] max-w-[200px] shrink-0'} p-2 rounded-xl border text-left flex items-center gap-2.5 transition-all cursor-pointer ${
-                    isSelected
-                      ? batchMode
-                        ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-500 ring-2 ring-indigo-500/20'
-                        : 'bg-blue-50 dark:bg-blue-950/50 border-blue-500 ring-2 ring-blue-500/20'
-                      : 'bg-slate-50/80 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 hover:border-slate-300'
-                  }`}
-                >
-                  {batchMode && (
-                    <span
-                      className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
-                        isSelected
-                          ? 'bg-indigo-600 border-indigo-600 text-white'
-                          : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-600'
+            {allTurmas.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
+                Nenhuma turma ativa atribuída até o momento.
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                {allTurmas.map((turma) => {
+                  const active = selectedTurma === turma || areSameTurma(selectedTurma, turma);
+                  const count = turmaCounts[turma] || 0;
+                  return (
+                    <button
+                      key={turma}
+                      type="button"
+                      onClick={() => handleTurmaChange(turma)}
+                      aria-pressed={active}
+                      className={`min-h-[48px] px-3.5 py-2.5 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                        active
+                          ? 'bg-blue-600 text-white border-blue-600 ring-2 ring-blue-500/25 shadow-xs'
+                          : 'bg-slate-50 dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700/80 hover:border-blue-300 dark:hover:border-blue-700'
                       }`}
                     >
-                      {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
-                    </span>
-                  )}
-                  {s.photoUrl?.trim() ? (
-                    <img
-                      src={s.photoUrl}
-                      alt={s.name}
-                      className="w-9 h-9 rounded-full object-cover shrink-0 border border-slate-200 dark:border-slate-700"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : (
-                    <div className="w-9 h-9 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center text-[11px] font-bold text-blue-700 dark:text-blue-300 shrink-0">
-                      {s.name
-                        .split(' ')
-                        .filter(Boolean)
-                        .slice(0, 2)
-                        .map((part) => part[0])
-                        .join('')
-                        .toUpperCase()}
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-bold text-slate-900 dark:text-white truncate leading-tight">
-                      {s.callNumber ? `${s.callNumber}. ` : ''}
-                      {s.name.split(' ').slice(0, 2).join(' ')}
-                    </p>
-                    <p className="text-[10px] font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1 mt-0.5 font-mono tabular-nums">
-                      <span>{s.attendanceRate}%</span>
-                      {risk.level !== 'low' && (
-                        <span
-                          className={`inline-flex items-center gap-0.5 font-sans font-bold ${
-                            risk.level === 'high'
-                              ? 'text-rose-600 dark:text-rose-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                          }`}
-                        >
-                          · <ShieldAlert className="w-3 h-3" /> {risk.level === 'high' ? 'Risco' : 'Alerta'}
-                        </span>
-                      )}
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
+                      <span className="text-sm font-extrabold tracking-tight truncate">
+                        {turma}
+                      </span>
+                      <span
+                        className={`text-[11px] font-bold tabular-nums shrink-0 ${
+                          active ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {count} {count === 1 ? 'aluno' : 'alunos'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
+
+          {/* Scrollable Vertical Student Grid (Single or Multi-select in Batch Mode) */}
+          {filteredStudents.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 p-5 text-center space-y-2">
+              <p className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                Nenhum estudante encontrado {studentFilterText.trim() ? `para "${studentFilterText}"` : `na turma ${selectedTurma}`}.
+              </p>
+              {studentFilterText.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setStudentFilterText('')}
+                  className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold text-blue-600 dark:text-blue-400 hover:bg-slate-50 cursor-pointer"
+                >
+                  Limpar filtro
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-64 overflow-y-auto pr-1">
+              {filteredStudents.map((s) => {
+                const isSelected = batchMode
+                  ? batchStudentIds.includes(s.id)
+                  : s.id === selectedStudentId;
+                const risk = calculateStudentDropoutRisk(s);
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => (batchMode ? toggleBatchStudent(s.id) : setSelectedStudentId(s.id))}
+                    className={`min-h-[58px] w-full p-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-all cursor-pointer ${
+                      isSelected
+                        ? batchMode
+                          ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-500 ring-2 ring-indigo-500/20'
+                          : 'bg-blue-50 dark:bg-blue-950/50 border-blue-500 ring-2 ring-blue-500/20'
+                        : 'bg-slate-50/80 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    {batchMode && (
+                      <span
+                        className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                          isSelected
+                            ? 'bg-indigo-600 border-indigo-600 text-white'
+                            : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-600'
+                        }`}
+                      >
+                        {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                      </span>
+                    )}
+                    <StudentAvatar student={s} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white truncate leading-tight">
+                        {s.callNumber ? `${s.callNumber}. ` : ''}
+                        {s.name}
+                      </p>
+                      <p className="text-[10px] font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1 mt-0.5 font-mono tabular-nums truncate">
+                        <span>{s.attendanceRate}%</span>
+                        {s.ra && <span>· RA {s.ra}</span>}
+                        {risk.level !== 'low' && (
+                          <span
+                            className={`inline-flex items-center gap-0.5 font-sans font-bold ${
+                              risk.level === 'high'
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            · <ShieldAlert className="w-3 h-3" /> {risk.level === 'high' ? 'Risco' : 'Alerta'}
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* Selected Context Bar */}
           {batchMode ? (
@@ -829,24 +937,7 @@ export default function RegistroRapidoView({
             selectedDropoutRisk && (
               <div className="bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="flex items-center gap-3 min-w-0">
-                  {selectedStudent.photoUrl?.trim() ? (
-                    <img
-                      src={selectedStudent.photoUrl}
-                      alt={selectedStudent.name}
-                      className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : (
-                    <div className="w-10 h-10 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center text-xs font-bold text-blue-700 dark:text-blue-300 shrink-0">
-                      {selectedStudent.name
-                        .split(' ')
-                        .filter(Boolean)
-                        .slice(0, 2)
-                        .map((part) => part[0])
-                        .join('')
-                        .toUpperCase()}
-                    </div>
-                  )}
+                  <StudentAvatar student={selectedStudent} size="md" />
                   <div className="min-w-0">
                     <h4 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
                       {selectedStudent.name}
@@ -1056,16 +1147,23 @@ export default function RegistroRapidoView({
 
             {/* Phrase Buttons */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {activeGroup?.phrases.map((phrase, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => handleAddQuickPhrase(phrase, activeGroup.defaultTag)}
-                  className="min-h-[44px] p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 hover:bg-blue-50 dark:hover:bg-blue-950/30 hover:border-blue-300 dark:hover:border-blue-700 text-left text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
-                >
-                  + {phrase}
-                </button>
-              ))}
+              {activeGroup?.phrases.map((phrase, idx) => {
+                const isSelected = entryText.includes(phrase);
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => handleAddQuickPhrase(phrase, activeGroup.defaultTag)}
+                    className={`min-h-[44px] p-2.5 rounded-xl border text-left text-xs font-semibold transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                      isSelected
+                        ? 'bg-blue-600 text-white border-blue-600 ring-2 ring-blue-500/30 shadow-xs'
+                        : 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 hover:bg-blue-50 dark:hover:bg-blue-950/30 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    <span>{isSelected ? '✓ ' : '+ '}{phrase}</span>
+                  </button>
+                );
+              })}
             </div>
 
             {/* Learned Occurrences */}
@@ -1075,30 +1173,42 @@ export default function RegistroRapidoView({
                   Histórico frequente da equipe:
                 </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {learnedOccurrences.map((phrase, idx) => (
-                    <div
-                      key={idx}
-                      className="inline-flex items-center bg-amber-50/60 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 rounded-lg border border-amber-200 dark:border-amber-800/60 overflow-hidden"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleAddQuickPhrase(phrase, '#Mediação')}
-                        className="min-h-[36px] text-[11px] px-2.5 py-1 cursor-pointer text-left font-medium"
+                  {learnedOccurrences.map((phrase, idx) => {
+                    const isSelected = entryText.includes(phrase);
+                    return (
+                      <div
+                        key={idx}
+                        className={`inline-flex items-center rounded-lg border overflow-hidden transition-all ${
+                          isSelected
+                            ? 'bg-amber-600 text-white border-amber-600 shadow-xs ring-1 ring-amber-400'
+                            : 'bg-amber-50/60 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 border-amber-200 dark:border-amber-800/60'
+                        }`}
                       >
-                        + {phrase}
-                      </button>
-                      {learnedOccurrences.length > 2 && (
                         <button
                           type="button"
-                          onClick={(e) => handleRemoveLearnedOccurrence(phrase, e)}
-                          className="min-h-[36px] px-2 text-amber-600 hover:text-rose-600 border-l border-amber-200 dark:border-amber-800/60 text-xs cursor-pointer"
-                          title="Remover sugestão"
+                          onClick={() => handleAddQuickPhrase(phrase, '#Mediação')}
+                          className="min-h-[36px] text-[11px] px-2.5 py-1 cursor-pointer text-left font-bold flex items-center gap-1"
                         >
-                          ×
+                          <span>{isSelected ? '✓' : '+'}</span>
+                          <span>{phrase}</span>
                         </button>
-                      )}
-                    </div>
-                  ))}
+                        {learnedOccurrences.length > 2 && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleRemoveLearnedOccurrence(phrase, e)}
+                            className={`min-h-[36px] px-2 border-l text-xs cursor-pointer ${
+                              isSelected
+                                ? 'text-white/80 hover:text-white border-amber-500'
+                                : 'text-amber-600 hover:text-rose-600 border-amber-200 dark:border-amber-800/60'
+                            }`}
+                            title="Remover sugestão"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

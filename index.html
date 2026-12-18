@@ -2,6 +2,9 @@
 <html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>EduGestor IA - Prontuários e Gestão Pedagógica</title>
     <meta name="description" content="Assistente inteligente para gestão pedagógica, prontuários de estudantes, ocorrências e apoio ao professor com a IA do Gemini." />
@@ -21,6 +24,54 @@
   </head>
   <body class="bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 min-h-screen">
     <div id="root"></div>
+    <script>
+      (function () {
+        var FLAG = 'edugestor_sw_recover_once';
+        function recoverStaleBuild() {
+          try {
+            if (sessionStorage.getItem(FLAG)) return;
+            sessionStorage.setItem(FLAG, '1');
+            var tasks = [];
+            if ('serviceWorker' in navigator) {
+              tasks.push(
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                })
+              );
+            }
+            if (window.caches && caches.keys) {
+              tasks.push(
+                caches.keys().then(function (keys) {
+                  return Promise.all(
+                    keys
+                      .filter(function (k) { return !/firestore|indexeddb/i.test(k); })
+                      .map(function (k) { return caches.delete(k); })
+                  );
+                })
+              );
+            }
+            Promise.all(tasks).finally(function () {
+              if (navigator.onLine) {
+                try {
+                  var u = new URL(window.location.href);
+                  u.searchParams.set('_v', String(Date.now()));
+                  window.location.replace(u.toString());
+                  return;
+                } catch (_) {}
+              }
+              window.location.reload();
+            });
+          } catch (_) {}
+        }
+        window.addEventListener('vite:preloadError', function () { recoverStaleBuild(); });
+        window.addEventListener('error', function (ev) {
+          var t = ev && ev.target;
+          if (t && t.tagName === 'SCRIPT' && t.src && t.src.indexOf('/assets/') !== -1) {
+            recoverStaleBuild();
+          }
+        }, true);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

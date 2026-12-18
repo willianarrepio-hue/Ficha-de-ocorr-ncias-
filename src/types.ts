@@ -128,9 +128,11 @@ export interface PlatformEngagementRecord {
 export interface StudentTransferRecord {
   id: string;
   date: string;
-  type: 'remanejamento_turma' | 'reclassificacao' | 'transferencia_escola' | 'reativacao';
+  type: 'promocao_serie' | 'remanejamento_turma' | 'reclassificacao' | 'transferencia_escola' | 'reativacao';
   fromTurma: string;
   toTurma?: string;
+  schoolYear?: string;
+  fromSchool?: string;
   destinationSchool?: string;
   justification: string;
   processedBy: string;
@@ -169,10 +171,32 @@ export interface Student {
   updatedAt?: string;
 }
 
+export interface StudentPhotoDoc {
+  id: string;
+  studentId: string;
+  schoolName: string;
+  photoDataUrl: string;
+  updatedAt: string;
+  updatedByUid: string;
+  updatedByName: string;
+}
+
 export interface School {
   name: string;
   diretoriaEnsino: string;
   municipio: string;
+}
+
+export interface SchoolDirectoryEntry {
+  id: string;
+  name: string;
+  diretoriaEnsino: string;
+  municipio: string;
+  createdByUid?: string;
+  createdByEmail?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  updatedByUid?: string;
 }
 
 export interface Teacher {
@@ -180,6 +204,8 @@ export interface Teacher {
   name: string;
   role: 'professor' | 'coordenador' | 'diretor' | 'vice-diretor' | 'admin-geral' | 'super-admin';
   school: School;
+  schoolId?: string;
+  independentSchool?: boolean;
   disciplines: string[];
   turmas: string[];
   schedules?: string;
@@ -223,6 +249,7 @@ export interface Invitation {
   role: 'professor' | 'coordenador' | 'diretor' | 'vice-diretor';
   disciplines: string[];
   turmas: string[];
+  school?: School;
   invitedBy: string;
   createdAt: string;
   status: 'created' | 'processing' | 'sent' | 'delivered' | 'opened' | 'register_started' | 'register_completed' | 'waiting_approval' | 'approved' | 'rejected' | 'expired' | 'failed' | 'email_sent' | 'email_delivered' | 'waiting_register';
@@ -285,6 +312,7 @@ export interface ClassObservation {
   estrategiasAplicadas: string[];
   resultadoObtido: string;
   associatedStudentIds: string[]; // students referenced in the observation
+  schoolName?: string;
   createdAt: string;
   updatedAt?: string;
 }

@@ -10,6 +10,7 @@ import {
   Trash2,
   ShieldAlert,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { Student, SyncConflict } from '../types';
 import {
@@ -84,16 +85,21 @@ export default function SyncConflictModal({
 
   const handleCopyPayload = async (conflict: SyncConflict) => {
     try {
+      const targetData = Array.isArray(conflict.localData)
+        ? conflict.localData[0]
+        : conflict.localData;
+      const latestTimelineText =
+        Array.isArray(targetData?.timeline) && targetData.timeline.length > 0
+          ? (targetData.timeline.find((e: any) => !e?.deleted) || targetData.timeline[0])?.text || ''
+          : '';
       const textSummary = [
         `Registro Offline Bloqueado: ${conflict.entityLabel}`,
         `Data local: ${new Date(conflict.localTimestamp).toLocaleString('pt-BR')}`,
-        conflict.localData?.generalObservations
-          ? `Observações Gerais: ${conflict.localData.generalObservations}`
+        targetData?.generalObservations
+          ? `Observações Gerais: ${targetData.generalObservations}`
           : '',
-        conflict.localData?.text ? `Texto: ${conflict.localData.text}` : '',
-        Array.isArray(conflict.localData?.timeline) && conflict.localData.timeline.length > 0
-          ? `Último registro: ${conflict.localData.timeline[0]?.text || ''}`
-          : '',
+        targetData?.text ? `Texto: ${targetData.text}` : '',
+        latestTimelineText ? `Último registro: ${latestTimelineText}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -207,6 +213,17 @@ export default function SyncConflictModal({
                         {conflict.errorMessage}
                       </p>
                       <div className="flex flex-wrap gap-2">
+                        {conflict.entityType === 'student' && !Array.isArray(conflict.localData) && conflict.localData?.id && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleResolve(conflict, 'local')}
+                            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                            <span>Tentar Reenviar Agora</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleCopyPayload(conflict)}

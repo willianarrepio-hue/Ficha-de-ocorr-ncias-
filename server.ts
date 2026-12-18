@@ -1,13 +1,13 @@
 import express from "express";
+import fs from "fs";
 import path from "path";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '15mb' }));
 
@@ -1361,9 +1361,64 @@ app.post("/api/ai/transcribe-audio", async (req, res) => {
   }
 });
 
+function applyNoStoreHeaders(res: express.Response) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.removeHeader('ETag');
+  res.removeHeader('Last-Modified');
+}
+
+function readBuiltVersionId(): string | null {
+  try {
+    const versionFile = path.join(process.cwd(), 'dist', 'version.json');
+    if (fs.existsSync(versionFile)) {
+      const parsed = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
+      if (parsed && typeof parsed.buildId === 'string' && parsed.buildId.trim()) {
+        return parsed.buildId.trim();
+      }
+    }
+    const distIndex = path.join(process.cwd(), 'dist', 'index.html');
+    if (fs.existsSync(distIndex)) {
+      const stat = fs.statSync(distIndex);
+      return `mtime-${Math.trunc(stat.mtimeMs)}`;
+    }
+  } catch {
+    // ignore read error
+  }
+  return null;
+}
+
+// Health check route (responds immediately during cold boot)
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true, env: process.env.NODE_ENV || "development" });
+});
+
+// Live build version endpoint (never cached, used by desktop/mobile clients to detect stale bundles)
+app.get("/api/app-version", (_req, res) => {
+  applyNoStoreHeaders(res);
+  const isRunningBundledServer = Boolean(
+    process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('dist/server.cjs')
+  );
+  const isProd = process.env.NODE_ENV === "production" || isRunningBundledServer;
+  const buildId = isProd ? (readBuiltVersionId() || 'prod') : 'dev';
+  res.json({
+    buildId,
+    env: isProd ? 'production' : 'development',
+    checkedAt: new Date().toISOString(),
+  });
+});
+
 // 6. Setup Vite dev or static server for production
 async function startServer() {
-  if (process.env.NODE_ENV !== "production") {
+  const isRunningBundledServer = Boolean(
+    process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('dist/server.cjs')
+  );
+  const isProduction = process.env.NODE_ENV === "production" || isRunningBundledServer;
+
+  if (!isProduction) {
     // HMR is disabled in AI Studio; serve a clean no-WebSocket @vite/client shim
     // so CSS injection works without triggering failed HMR WebSocket connections.
     app.get("/@vite/client", (_req, res) => {
@@ -1419,27 +1474,119 @@ async function startServer() {
       `);
     });
 
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        watch: null,
-      },
-      appType: "spa",
+    let viteMiddleware: express.RequestHandler | null = null;
+    let viteInitPromise: Promise<void> | null = null;
+
+    const ensureViteReady = () => {
+      if (!viteInitPromise) {
+        viteInitPromise = (async () => {
+          const { createServer: createViteServer } = await import("vite");
+          const vite = await createViteServer({
+            server: {
+              middlewareMode: true,
+              hmr: false,
+              watch: null,
+            },
+            appType: "spa",
+          });
+          viteMiddleware = vite.middlewares;
+        })().catch((err) => {
+          console.error("Failed to initialize Vite dev server:", err);
+          viteInitPromise = null;
+          throw err;
+        });
+      }
+      return viteInitPromise;
+    };
+
+    app.use(async (req, res, next) => {
+      if (req.path.startsWith("/api/")) return next();
+      try {
+        if (!viteMiddleware) {
+          await ensureViteReady();
+        }
+        if (viteMiddleware) {
+          return viteMiddleware(req, res, next);
+        }
+        next();
+      } catch (err) {
+        next(err);
+      }
     });
-    app.use(vite.middlewares);
+
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`EduGestor IA server running on http://0.0.0.0:${PORT} [ENV: ${process.env.NODE_ENV || 'development'}]`);
+      // Start warming Vite immediately after binding port 3000
+      void ensureViteReady();
+    });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    // Serve client router fallback
+    const distIndexPath = path.join(distPath, 'index.html');
+
+    app.get('/version.json', (_req, res) => {
+      applyNoStoreHeaders(res);
+      const buildId = readBuiltVersionId() || 'prod';
+      res.json({ buildId });
+    });
+
+    // Legacy compatibility bridge for desktop browsers holding an older cached index.html
+    // that still requests /registerSW.js: force updateViaCache: 'none' and immediate update check.
+    app.get('/registerSW.js', (_req, res) => {
+      applyNoStoreHeaders(res);
+      res.type('application/javascript').send(
+        "if('serviceWorker'in navigator){navigator.serviceWorker.register('/sw.js',{scope:'/',updateViaCache:'none'}).then(function(r){return r.update().catch(function(){});}).catch(function(){});}"
+      );
+    });
+
+    app.get(['/', '/index.html'], (_req, res) => {
+      applyNoStoreHeaders(res);
+      res.sendFile(distIndexPath, { etag: false, lastModified: false });
+    });
+
+    app.use(
+      express.static(distPath, {
+        etag: false,
+        lastModified: false,
+        index: false,
+        setHeaders(res, filePath) {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (
+            normalized.endsWith('/index.html') ||
+            normalized.endsWith('/sw.js') ||
+            normalized.endsWith('/registerSW.js') ||
+            normalized.endsWith('/manifest.webmanifest') ||
+            normalized.endsWith('/version.json') ||
+            /\/workbox-[^/]+\.js$/i.test(normalized)
+          ) {
+            applyNoStoreHeaders(res);
+          } else if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=3600, must-revalidate');
+          }
+        },
+      })
+    );
+
+    // Serve client router fallback only for non-asset navigation requests
     app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (
+        req.path.startsWith('/assets/') ||
+        /\.(js|mjs|css|map|png|jpg|jpeg|svg|ico|webp|woff2?|json|webmanifest)$/i.test(req.path)
+      ) {
+        return res.status(404).end();
+      }
+      applyNoStoreHeaders(res);
+      res.sendFile(distIndexPath, { etag: false, lastModified: false });
+    });
+
+    app.listen(PORT, "0.0.0.0", () => {
+      console.log(`EduGestor IA server running on http://0.0.0.0:${PORT} [ENV: ${process.env.NODE_ENV || 'production'}]`);
     });
   }
-
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`EduGestor IA server running on http://0.0.0.0:${PORT} [ENV: ${process.env.NODE_ENV || 'development'}]`);
-  });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("Fatal error starting EduGestor IA server:", err);
+  process.exit(1);
+});

@@ -12,45 +12,84 @@ import {
   Bell,
   ShieldAlert,
   Sparkles,
-  UserCheck
+  UserCheck,
+  RefreshCw
 } from 'lucide-react';
+import type { RbacSyncDiagnostics } from '../firebase';
 import { calculateStudentDropoutRisk } from '../utils/pedagogicalIntelligence';
+import { isManagementProfile } from '../utils/navigationConfig';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
+import StudentAvatar from './StudentAvatar';
 
 interface DashboardViewProps {
   students: Student[];
   teacher: Teacher;
   setView: (view: string) => void;
   setSelectedStudent: (student: Student | null) => void;
+  hasInitialRemoteStudentsLoad?: boolean;
+  remoteStudentsError?: string | null;
+  rbacDiagnostics?: RbacSyncDiagnostics | null;
+  isRepairingSync?: boolean;
+  onRepairAccessSync?: () => Promise<void> | void;
 }
 
 export default function DashboardView({
   students,
   teacher,
   setView,
-  setSelectedStudent
+  setSelectedStudent,
+  hasInitialRemoteStudentsLoad = false,
+  remoteStudentsError = null,
+  rbacDiagnostics = null,
+  isRepairingSync = false,
+  onRepairAccessSync,
 }: DashboardViewProps) {
   const [unreadNotifs, setUnreadNotifs] = useState<SystemNotification[]>([]);
+
+  const isSuperAdmin =
+    teacher.role === 'super-admin' ||
+    teacher.email?.toLowerCase().trim() === 'willian.arrepio@gmail.com';
+  const isManagement = isManagementProfile(teacher);
 
   useEffect(() => {
     const saved = localStorage.getItem('edugestor_notifications');
     if (saved) {
       const all = JSON.parse(saved) as SystemNotification[];
-      setUnreadNotifs(all.filter((n) => !n.read));
+      const filtered = all.filter((n) => {
+        if (n.read) return false;
+        const isSmtpOrHierarchyAlert =
+          n.type === 'system_alert' ||
+          n.emailStatus === 'failed' ||
+          n.targetRole === 'super-admin' ||
+          /smtp|hierarquia|fila de reenvio|blacklist|550|535|554/i.test(
+            `${n.title || ''} ${n.message || ''}`
+          );
+        if (!isSuperAdmin && isSmtpOrHierarchyAlert) {
+          return false;
+        }
+        return true;
+      });
+      setUnreadNotifs(filtered);
     }
-  }, []);
+  }, [isSuperAdmin]);
 
-  const totalStudents = students.length;
+  const activeStudents = useMemo(
+    () => students.filter(isStudentActiveInTurma),
+    [students]
+  );
+
+  const totalStudents = activeStudents.length;
 
   const allEvents = useMemo(
     () =>
-      students
+      activeStudents
         .flatMap((s) =>
           (s.timeline || [])
             .filter((e) => !e.deleted)
             .map((e) => ({ ...e, studentName: s.name, student: s }))
         )
         .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()),
-    [students]
+    [activeStudents]
   );
 
   const occurrences = allEvents.filter(
@@ -58,50 +97,64 @@ export default function DashboardView({
   );
   const recentOccurrencesCount = occurrences.length;
 
-  const studentsRealizando = students.filter((s) => s.platformStatus === 'sim').length;
-  const studentsNaoRealizando = students.filter((s) => s.platformStatus === 'nao').length;
-  const studentsParcial = students.filter((s) => s.platformStatus === 'parcial').length;
+  const studentsRealizando = activeStudents.filter((s) => s.platformStatus === 'sim').length;
+  const studentsNaoRealizando = activeStudents.filter((s) => s.platformStatus === 'nao').length;
+  const studentsParcial = activeStudents.filter((s) => s.platformStatus === 'parcial').length;
 
   const pendingPlatformCounts = {
-    tarefaSp: students.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('tarefaSp')).length,
-    matific: students.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('matific')).length,
-    redacaoPaulista: students.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('redacaoPaulista')).length,
-    leiaSp: students.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('leiaSp')).length,
-    alura: students.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('alura')).length,
-    speak: students.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('speak')).length
+    tarefaSp: activeStudents.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('tarefaSp')).length,
+    matific: activeStudents.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('matific')).length,
+    redacaoPaulista: activeStudents.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('redacaoPaulista')).length,
+    leiaSp: activeStudents.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('leiaSp')).length,
+    alura: activeStudents.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('alura')).length,
+    speak: activeStudents.filter((s) => s.platformStatus !== 'sim' && s.pendingPlatforms?.includes('speak')).length
   };
   const totalPendingFlags = Object.values(pendingPlatformCounts).reduce((a, b) => a + b, 0);
 
   const averageAttendance =
     totalStudents > 0
-      ? (students.reduce((acc, s) => acc + s.attendanceRate, 0) / totalStudents).toFixed(1)
+      ? (activeStudents.reduce((acc, s) => acc + s.attendanceRate, 0) / totalStudents).toFixed(1)
       : '0';
 
   // Radar de Risco de Evasão & Busca Ativa
   const studentsAtRisk = useMemo(() => {
-    return students
-      .filter((s) => s.status !== 'transferred_school' && s.status !== 'archived')
+    return activeStudents
       .map((student) => ({
         student,
         risk: calculateStudentDropoutRisk(student)
       }))
       .filter((item) => item.risk.level !== 'low')
       .sort((a, b) => b.risk.score - a.risk.score);
-  }, [students]);
+  }, [activeStudents]);
 
   const highRiskCount = studentsAtRisk.filter((i) => i.risk.level === 'high').length;
 
-  const bestLeiaSp = [...students].sort((a, b) => b.metrics.leiaSp - a.metrics.leiaSp)[0];
-  const bestMatific = [...students].sort((a, b) => b.metrics.matific - a.metrics.matific)[0];
-  const bestRedacaoPaulista = [...students].sort(
+  const bestLeiaSp = [...activeStudents].sort((a, b) => b.metrics.leiaSp - a.metrics.leiaSp)[0];
+  const bestMatific = [...activeStudents].sort((a, b) => b.metrics.matific - a.metrics.matific)[0];
+  const bestRedacaoPaulista = [...activeStudents].sort(
     (a, b) => (b.metrics.redacaoPaulista || 0) - (a.metrics.redacaoPaulista || 0)
   )[0];
-  const bestSpeak = [...students].sort((a, b) => (b.metrics.speak || 0) - (a.metrics.speak || 0))[0];
+  const bestSpeak = [...activeStudents].sort((a, b) => (b.metrics.speak || 0) - (a.metrics.speak || 0))[0];
 
   const handleOpenBuscaAtivaForStudent = (student: Student) => {
     setSelectedStudent(student);
     setView('registro-rapido');
   };
+
+  const assignedTurmas =
+    rbacDiagnostics?.turmas && rbacDiagnostics.turmas.length > 0
+      ? rbacDiagnostics.turmas
+      : teacher.turmas || [];
+  const activeCloudSchoolName = rbacDiagnostics?.schoolName || teacher.school.name;
+  const syncDiagnosticError = rbacDiagnostics?.error || remoteStudentsError || null;
+  const showProfessorAccessDiagnostics =
+    !isManagement &&
+    !isSuperAdmin &&
+    !teacher.independentSchool &&
+    Boolean(
+      syncDiagnosticError ||
+        (hasInitialRemoteStudentsLoad && totalStudents === 0)
+    );
 
   return (
     <div className="space-y-5 sm:space-y-6" id="dashboard-view">
@@ -146,8 +199,8 @@ export default function DashboardView({
         </div>
       </div>
 
-      {/* Real-time Notifications Strip */}
-      {unreadNotifs.length > 0 && (
+      {/* Real-time Notifications Strip (Somente gestão escolar e sem alertas SMTP para não-SuperAdmin) */}
+      {isManagement && unreadNotifs.length > 0 && (
         <div
           className="bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900 rounded-2xl p-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-xs"
           id="dashboard-notif-bar"
@@ -173,6 +226,68 @@ export default function DashboardView({
             <span>Ver na Central</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
+        </div>
+      )}
+
+      {/* Professor Session Access Diagnostics & 1-Click Cloud Sync Repair */}
+      {showProfessorAccessDiagnostics && (
+        <div
+          className={`rounded-2xl border p-4 sm:p-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-xs ${
+            syncDiagnosticError
+              ? 'bg-rose-50 dark:bg-rose-950/25 border-rose-200 dark:border-rose-800/80'
+              : 'bg-amber-50 dark:bg-amber-950/25 border-amber-200 dark:border-amber-800/80'
+          }`}
+          id="professor-access-diagnostics"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className={`p-2 rounded-xl shrink-0 ${
+                syncDiagnosticError
+                  ? 'bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300'
+                  : 'bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              <ShieldAlert className="w-5 h-5" />
+            </div>
+            <div className="space-y-1 min-w-0 text-xs">
+              <h3 className="font-bold text-slate-900 dark:text-white text-sm">
+                {syncDiagnosticError
+                  ? 'Falha na sincronização das suas turmas e prontuários'
+                  : assignedTurmas.length > 0
+                    ? 'Turmas atribuídas sem prontuários carregados neste dispositivo'
+                    : 'Nenhuma turma vinculada na nuvem até o momento'}
+              </h3>
+              <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                Unidade: <strong>{activeCloudSchoolName}</strong>
+                {' · '}
+                Turmas na nuvem (<span className="font-mono tabular-nums">{assignedTurmas.length}</span>):{' '}
+                <strong>{assignedTurmas.length > 0 ? assignedTurmas.join(', ') : 'Nenhuma atribuída'}</strong>
+              </p>
+              {syncDiagnosticError ? (
+                <p className="text-rose-700 dark:text-rose-300 font-medium break-words">
+                  Detalhe técnico: {syncDiagnosticError}
+                </p>
+              ) : (
+                <p className="text-slate-600 dark:text-slate-400">
+                  {assignedTurmas.length > 0
+                    ? 'Clique no botão ao lado para revalidar suas permissões e baixar os prontuários das suas turmas.'
+                    : 'Se a Direção já atribuiu suas turmas, clique ao lado para buscar a atualização na nuvem.'}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {onRepairAccessSync && (
+            <button
+              type="button"
+              disabled={isRepairingSync}
+              onClick={() => void onRepairAccessSync()}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 dark:text-slate-900 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 shrink-0 ${isRepairingSync ? 'animate-spin' : ''}`} />
+              <span>{isRepairingSync ? 'Sincronizando...' : 'Sincronizar Turmas e Prontuários'}</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -243,7 +358,7 @@ export default function DashboardView({
 
         <button
           type="button"
-          onClick={() => setView('estatisticas')}
+          onClick={() => setView('alunos')}
           className="bg-white dark:bg-slate-800 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-700 flex items-center gap-3.5 shadow-xs hover:shadow-md hover:border-indigo-400 dark:hover:border-indigo-500 transition-all cursor-pointer text-left"
         >
           <div className="p-2.5 sm:p-3 bg-indigo-50 dark:bg-indigo-950/40 rounded-xl text-indigo-600 dark:text-indigo-400 shrink-0">
@@ -310,24 +425,7 @@ export default function DashboardView({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    {student.photoUrl?.trim() ? (
-                      <img
-                        src={student.photoUrl}
-                        alt={student.name}
-                        className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : (
-                      <div className="w-10 h-10 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center text-xs font-bold text-blue-700 dark:text-blue-300 shrink-0">
-                        {student.name
-                          .split(' ')
-                          .filter(Boolean)
-                          .slice(0, 2)
-                          .map((part) => part[0])
-                          .join('')
-                          .toUpperCase()}
-                      </div>
-                    )}
+                    <StudentAvatar student={student} size="md" />
                     <div className="min-w-0">
                       <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
                         {student.name}

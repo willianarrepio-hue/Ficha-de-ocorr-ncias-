@@ -10,6 +10,7 @@ import {
   School, GraduationCap, ChevronRight, User, TrendingDown, Minus
 } from 'lucide-react';
 import { DEFAULT_INDICATORS, PlatformIndicator, ScopedOverride } from './MetasView';
+import StudentAvatar from './StudentAvatar';
 
 const PLATFORM_LABELS: Record<string, string> = {
   matific: 'Matific',
@@ -803,9 +804,7 @@ export default function EngajamentoView({ students, teacher }: EngajamentoViewPr
           {activeStudent && (
             <div className="bg-slate-900 text-white p-5 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-4 border border-slate-800 shadow-md">
               <div className="flex items-center space-x-4">
-                <div className="w-12 h-12 rounded-full bg-blue-600 border-2 border-white flex items-center justify-center text-lg font-black shrink-0">
-                  {activeStudent.name.charAt(0)}
-                </div>
+                <StudentAvatar student={activeStudent} size="lg" />
                 <div>
                   <h3 className="text-sm font-black">{activeStudent.name}</h3>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[11px] text-slate-300">

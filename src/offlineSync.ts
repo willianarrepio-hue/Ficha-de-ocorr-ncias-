@@ -12,11 +12,21 @@ import {
   deleteClassObservationFromFirestore,
   savePlatformGoalToFirestore,
   batchSyncPlatformGoals,
+  saveStudentPhotoToFirestore,
+  deleteStudentPhotoFromFirestore,
   fetchStudentFromServer,
   getKnownRemoteStudentUpdatedAt,
   isFirebaseReadyForSync,
 } from './firebase';
-import { isNetworkOnline, NETWORK_STATUS_EVENT } from './hooks/useOnlineStatus';
+import {
+  isNetworkOnline,
+  isSimulatedOffline,
+  isNetworkFailureError,
+  probeRealConnectivity,
+  reportNetworkReachability,
+  ensureGlobalNetworkMonitor,
+  NETWORK_STATUS_EVENT,
+} from './hooks/useOnlineStatus';
 import {
   Student,
   Teacher,
@@ -50,7 +60,9 @@ export interface OfflineOperation {
     | 'save_class_observation'
     | 'delete_class_observation'
     | 'save_platform_goal'
-    | 'batch_sync_goals';
+    | 'batch_sync_goals'
+    | 'save_student_photo'
+    | 'delete_student_photo';
   payload: any;
   timestamp: string;
   description: string;
@@ -69,6 +81,18 @@ function emitQueueEvent(eventName: string, detail: any): void {
   setTimeout(() => {
     window.dispatchEvent(new CustomEvent(eventName, { detail }));
   }, 0);
+}
+
+function getActiveTeachersContext(): Teacher[] | undefined {
+  if (typeof window === 'undefined') return undefined;
+  try {
+    const raw = localStorage.getItem('edugestor_active_users');
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? (parsed as Teacher[]) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function extractStudentScalarSnapshot(s: Student): Record<string, any> {
@@ -215,11 +239,63 @@ export function mergeStudentNonConflicting(
 /**
  * Sync Conflicts Storage Helpers
  */
+export function migratePermissionConflictsToQueue(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = localStorage.getItem(CONFLICTS_KEY);
+    if (!raw) return 0;
+    const all = JSON.parse(raw) as SyncConflict[];
+    if (!Array.isArray(all) || all.length === 0) return 0;
+
+    const permConflicts = all.filter(
+      (c) => c?.reason === 'permission_denied' || String(c?.id || '').startsWith('conflict_perm_')
+    );
+    if (permConflicts.length === 0) return 0;
+
+    const versionConflicts = all.filter(
+      (c) => c?.reason !== 'permission_denied' && !String(c?.id || '').startsWith('conflict_perm_')
+    );
+
+    if (versionConflicts.length === 0) {
+      localStorage.removeItem(CONFLICTS_KEY);
+    } else {
+      safeSetLocalStorageJson(CONFLICTS_KEY, versionConflicts);
+    }
+    emitQueueEvent('edugestor_sync_conflicts_changed', versionConflicts.length);
+
+    let reEnqueued = 0;
+    for (const c of permConflicts) {
+      if (!c?.localData) continue;
+      if (c.entityType === 'student') {
+        const list = Array.isArray(c.localData) ? c.localData : [c.localData];
+        const valid = list.filter((s: any) => s && s.id);
+        if (valid.length > 0) {
+          enqueueOfflineOperation('batch_sync', valid, 'Reenvio automático de prontuário');
+          reEnqueued++;
+        }
+      } else if (c.entityType === 'class_observation' && c.localData?.id) {
+        enqueueOfflineOperation('save_class_observation', c.localData, 'Reenvio automático de diário');
+        reEnqueued++;
+      } else if (c.entityType === 'turma' && c.localData?.id) {
+        enqueueOfflineOperation('save_turma', c.localData, 'Reenvio automático de turma');
+        reEnqueued++;
+      }
+    }
+    return reEnqueued;
+  } catch {
+    return 0;
+  }
+}
+
 export function getSyncConflicts(): SyncConflict[] {
   if (typeof window === 'undefined') return [];
   try {
+    migratePermissionConflictsToQueue();
     const raw = localStorage.getItem(CONFLICTS_KEY);
-    return raw ? (JSON.parse(raw) as SyncConflict[]) : [];
+    const parsed = raw ? (JSON.parse(raw) as SyncConflict[]) : [];
+    return parsed.filter(
+      (c) => c?.reason !== 'permission_denied' && !String(c?.id || '').startsWith('conflict_perm_')
+    );
   } catch {
     return [];
   }
@@ -231,6 +307,9 @@ export function getSyncConflictsCount(): number {
 
 export function upsertSyncConflict(conflict: SyncConflict): SyncConflict[] {
   if (typeof window === 'undefined') return [];
+  if (conflict.reason === 'permission_denied' || String(conflict.id || '').startsWith('conflict_perm_')) {
+    return getSyncConflicts();
+  }
   const current = getSyncConflicts().filter(
     (c) => !(c.entityType === conflict.entityType && c.entityId === conflict.entityId)
   );
@@ -250,6 +329,20 @@ export function dismissSyncConflict(conflictId: string): SyncConflict[] {
   }
   emitQueueEvent('edugestor_sync_conflicts_changed', next.length);
   return next;
+}
+
+export async function retryPermissionDeniedConflicts(): Promise<{ retried: number; resolved: number; remaining: number }> {
+  if (typeof window === 'undefined') return { retried: 0, resolved: 0, remaining: 0 };
+  const moved = migratePermissionConflictsToQueue();
+  if (!isNetworkOnline() || !isFirebaseReadyForSync()) {
+    return { retried: moved, resolved: 0, remaining: getOfflineQueueCount() };
+  }
+  const flushRes = await flushOfflineQueue();
+  return {
+    retried: moved + flushRes.processed + flushRes.errors,
+    resolved: flushRes.processed,
+    remaining: flushRes.errors,
+  };
 }
 
 export async function resolveStudentSyncConflict(
@@ -278,7 +371,7 @@ export async function resolveStudentSyncConflict(
     };
     if (localAdditions.length > 0 && isFirebaseReadyForSync()) {
       try {
-        await saveStudentToFirestore(finalStudent);
+        await saveStudentToFirestore(finalStudent, getActiveTeachersContext());
       } catch (err: any) {
         return { ok: false, error: err?.message || 'Erro ao enviar histórico mesclado.' };
       }
@@ -340,7 +433,7 @@ export async function resolveStudentSyncConflict(
 
   try {
     if (isFirebaseReadyForSync()) {
-      await saveStudentToFirestore(studentToSave);
+      await saveStudentToFirestore(studentToSave, getActiveTeachersContext());
     }
     dismissSyncConflict(conflictId);
     return { ok: true, resolvedStudent: studentToSave };
@@ -386,6 +479,19 @@ export function getProtectedLocalStudentIds(): Set<string> {
   return ids;
 }
 
+export function getProtectedLocalStudentPhotoIds(): Set<string> {
+  const ids = new Set<string>();
+  for (const op of getOfflineQueue()) {
+    if (op.type === 'save_student_photo' && op.payload?.studentId) {
+      ids.add(String(op.payload.studentId));
+    } else if (op.type === 'delete_student_photo') {
+      const sid = typeof op.payload === 'string' ? op.payload : op.payload?.studentId;
+      if (sid) ids.add(String(sid));
+    }
+  }
+  return ids;
+}
+
 /**
  * Enqueue an operation when offline or awaiting Firebase Auth session
  */
@@ -425,6 +531,26 @@ export function enqueueOfflineOperation(
         preservedBaseUpdatedAt = getKnownRemoteStudentUpdatedAt(payload.id) || payload.updatedAt;
       }
       next = current.filter((op) => !(op.type === type && op.payload?.id === payload.id));
+    } else if (type === 'save_student_photo' && payload?.studentId) {
+      const targetStudentId = String(payload.studentId);
+      next = current.filter((op) => {
+        if (op.type === 'save_student_photo') return String(op.payload?.studentId || '') !== targetStudentId;
+        if (op.type === 'delete_student_photo') {
+          const sid = typeof op.payload === 'string' ? op.payload : op.payload?.studentId;
+          return String(sid || '') !== targetStudentId;
+        }
+        return true;
+      });
+    } else if (type === 'delete_student_photo') {
+      const targetStudentId = String(typeof payload === 'string' ? payload : payload?.studentId || '');
+      next = current.filter((op) => {
+        if (op.type === 'save_student_photo') return String(op.payload?.studentId || '') !== targetStudentId;
+        if (op.type === 'delete_student_photo') {
+          const sid = typeof op.payload === 'string' ? op.payload : op.payload?.studentId;
+          return String(sid || '') !== targetStudentId;
+        }
+        return true;
+      });
     } else if (type === 'save_audit_log' && payload?.id) {
       next = current.filter((op) => !(op.type === 'save_audit_log' && op.payload?.id === payload.id));
     } else if (type === 'batch_sync' && Array.isArray(payload)) {
@@ -494,7 +620,7 @@ export function clearOfflineQueue(): void {
   emitQueueEvent('edugestor_offline_queue_changed', 0);
 }
 
-function isPermissionDeniedError(err: unknown): boolean {
+export function isPermissionDeniedError(err: unknown): boolean {
   const msg = String((err as any)?.message || err || '').toLowerCase();
   const code = String((err as any)?.code || '').toLowerCase();
   return code.includes('permission-denied') || msg.includes('permission') || msg.includes('insufficient permissions');
@@ -534,12 +660,12 @@ async function processStudentWithConflictCheck(
 
       // No scalar conflict: safely merge non-conflicting timeline & fields
       const merged = mergeStudentNonConflicting(student, remoteStudent, baseMeta?.baseSnapshot);
-      await saveStudentToFirestore(merged);
+      await saveStudentToFirestore(merged, getActiveTeachersContext());
       return { synced: true };
     }
   }
 
-  await saveStudentToFirestore(student);
+  await saveStudentToFirestore(student, getActiveTeachersContext());
   return { synced: true };
 }
 
@@ -573,10 +699,11 @@ export async function flushOfflineQueue(): Promise<{
   const remaining: OfflineOperation[] = [];
 
   try {
-    for (const op of queue) {
-      if (!isFirebaseReadyForSync()) {
-        remaining.push(op);
-        continue;
+    for (let i = 0; i < queue.length; i++) {
+      const op = queue[i];
+      if (!isNetworkOnline() || !isFirebaseReadyForSync()) {
+        remaining.push(...queue.slice(i));
+        break;
       }
       try {
         if (op.type === 'save_student') {
@@ -598,24 +725,53 @@ export async function flushOfflineQueue(): Promise<{
         } else if (op.type === 'batch_sync') {
           const list = Array.isArray(op.payload) ? (op.payload as Student[]) : [];
           if (list.length <= 25) {
+            const retryStudents: Student[] = [];
+            let abortedByNetwork = false;
             // Check student-by-student against server before overwriting
-            for (const s of list) {
+            for (let idx = 0; idx < list.length; idx++) {
+              const s = list[idx];
               if (!s?.id) continue;
               const baseMeta = op.studentBaseMap?.[s.id];
-              const res = await processStudentWithConflictCheck(s, baseMeta, op.timestamp);
-              if (res.conflict) {
-                upsertSyncConflict(res.conflict);
-                conflictsDetected++;
-              } else {
-                processed++;
+              try {
+                const res = await processStudentWithConflictCheck(s, baseMeta, op.timestamp);
+                if (res.conflict) {
+                  upsertSyncConflict(res.conflict);
+                  conflictsDetected++;
+                } else {
+                  processed++;
+                }
+              } catch (studentErr) {
+                if (isPermissionDeniedError(studentErr)) {
+                  console.warn('Permissão ainda propagando para estudante na fila; reagendando sincronização silenciosa:', s.id);
+                  emitQueueEvent('edugestor_rbac_refresh_requested', { source: 'batch_sync_student', studentId: s.id });
+                  errors++;
+                  retryStudents.push(s);
+                } else if (isNetworkFailureError(studentErr)) {
+                  reportNetworkReachability(false, 'sync_network_error');
+                  errors++;
+                  const unsentStudents = list.slice(idx);
+                  remaining.push({ ...op, payload: [...retryStudents, ...unsentStudents] });
+                  remaining.push(...queue.slice(i + 1));
+                  abortedByNetwork = true;
+                  break;
+                } else {
+                  errors++;
+                  retryStudents.push(s);
+                }
               }
             }
+            if (abortedByNetwork) {
+              break;
+            }
+            if (retryStudents.length > 0) {
+              remaining.push({ ...op, payload: retryStudents });
+            }
           } else {
-            await batchSyncStudents(list);
+            await batchSyncStudents(list, getActiveTeachersContext());
             processed++;
           }
         } else if (op.type === 'save_teacher') {
-          await saveTeacherToFirestore(op.payload as Teacher);
+          await saveTeacherToFirestore(op.payload as Teacher, getActiveTeachersContext());
           processed++;
         } else if (op.type === 'delete_teacher') {
           await deleteTeacherFromFirestore(op.payload as string);
@@ -624,16 +780,16 @@ export async function flushOfflineQueue(): Promise<{
           await batchSyncTeachers(op.payload as Teacher[]);
           processed++;
         } else if (op.type === 'save_turma') {
-          await saveTurmaToFirestore(op.payload as TurmaData);
+          await saveTurmaToFirestore(op.payload as TurmaData, getActiveTeachersContext());
           processed++;
         } else if (op.type === 'batch_sync_turmas') {
-          await batchSyncTurmas(op.payload as TurmaData[]);
+          await batchSyncTurmas(op.payload as TurmaData[], getActiveTeachersContext());
           processed++;
         } else if (op.type === 'save_audit_log') {
           await saveAuditLogToFirestore(op.payload as AuditLog);
           processed++;
         } else if (op.type === 'save_class_observation') {
-          await saveClassObservationToFirestore(op.payload as ClassObservation);
+          await saveClassObservationToFirestore(op.payload as ClassObservation, getActiveTeachersContext());
           processed++;
         } else if (op.type === 'delete_class_observation') {
           await deleteClassObservationFromFirestore(op.payload as string);
@@ -644,34 +800,33 @@ export async function flushOfflineQueue(): Promise<{
         } else if (op.type === 'batch_sync_goals') {
           await batchSyncPlatformGoals(op.payload as ScopedGoalConfigDoc[]);
           processed++;
+        } else if (op.type === 'save_student_photo') {
+          await saveStudentPhotoToFirestore(op.payload);
+          processed++;
+        } else if (op.type === 'delete_student_photo') {
+          const sid = typeof op.payload === 'string' ? op.payload : String(op.payload?.studentId || '');
+          if (sid) {
+            await deleteStudentPhotoFromFirestore(sid);
+          }
+          processed++;
         }
+        reportNetworkReachability(true, 'sync_success');
       } catch (err) {
         console.warn(`Erro ao sincronizar operação offline (${op.description}):`, err);
         if (isPermissionDeniedError(err)) {
-          const entityId = String(op.payload?.id || op.id);
-          const entityLabel =
-            op.payload?.name
-              ? `${op.payload.name}${op.payload.turma ? ` (${op.payload.turma})` : ''}`
-              : op.description;
-          upsertSyncConflict({
-            id: `conflict_perm_${op.id}`,
-            entityType:
-              op.type === 'save_class_observation'
-                ? 'class_observation'
-                : op.type === 'save_turma'
-                  ? 'turma'
-                  : 'student',
-            entityId,
-            entityLabel,
-            reason: 'permission_denied',
-            detectedAt: new Date().toISOString(),
-            localTimestamp: op.timestamp,
-            localData: op.payload,
-            diffs: [],
-            errorMessage:
-              'Sem permissão na nuvem para gravar este item (sua turma ou perfil pode ter sido alterado pela direção). Copie o texto antes de descartar.',
-          });
-          conflictsDetected++;
+          if (op.type === 'save_audit_log') {
+            console.warn('Registro de auditoria antigo ou não autorizado descartado da fila:', op.id);
+            continue;
+          }
+          console.warn('Aguardando propagação de permissões na nuvem; operação mantida na fila para reenvio automático:', op.description);
+          emitQueueEvent('edugestor_rbac_refresh_requested', { source: op.type, opId: op.id });
+          errors++;
+          remaining.push(op);
+        } else if (isNetworkFailureError(err)) {
+          reportNetworkReachability(false, 'sync_network_error');
+          errors++;
+          remaining.push(...queue.slice(i));
+          break;
         } else {
           errors++;
           remaining.push(op);
@@ -704,14 +859,23 @@ export async function flushOfflineQueue(): Promise<{
 }
 
 /**
- * Setup auto-sync trigger on browser 'online', simulated network recovery, and custom offline enqueue events
+ * Setup continuous auto-sync trigger on real connectivity recovery, focus, visibility,
+ * Firebase Auth cloud unlock, and pending-queue retry loop.
  */
 export function setupAutoSync(
   onSyncComplete?: (result: { processed: number; errors: number; conflictsDetected: number }) => void
 ): () => void {
   if (typeof window === 'undefined') return () => {};
+  ensureGlobalNetworkMonitor();
 
-  const handleOnline = async () => {
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const tryFlushNow = async (verifyConnectivityFirst = false) => {
+    if (getOfflineQueueCount() === 0 || isSimulatedOffline() || isFlushing) return;
+    if (verifyConnectivityFirst) {
+      const reachable = await probeRealConnectivity(true);
+      if (!reachable) return;
+    }
     if (!isNetworkOnline() || !isFirebaseReadyForSync()) return;
     const result = await flushOfflineQueue();
     if (onSyncComplete) {
@@ -719,10 +883,39 @@ export function setupAutoSync(
     }
   };
 
+  const scheduleFlush = (delayMs = 300, verifyConnectivityFirst = false) => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      void tryFlushNow(verifyConnectivityFirst);
+    }, delayMs);
+  };
+
+  const handleBrowserOnline = () => {
+    scheduleFlush(350, true);
+  };
+
   const handleNetworkStatusChanged = (e: Event) => {
     const detail = (e as CustomEvent<{ online?: boolean }>).detail;
     if (detail?.online) {
-      setTimeout(handleOnline, 250);
+      scheduleFlush(250, false);
+    }
+  };
+
+  const handleCloudAuthReady = () => {
+    scheduleFlush(200, false);
+  };
+
+  const handleQueueChanged = (e: Event) => {
+    const count = Number((e as CustomEvent<number>).detail ?? getOfflineQueueCount());
+    if (count > 0 && isNetworkOnline() && isFirebaseReadyForSync()) {
+      scheduleFlush(750, false);
+    }
+  };
+
+  const handleFocusOrVisibility = () => {
+    if (document.visibilityState === 'hidden') return;
+    if (getOfflineQueueCount() > 0) {
+      scheduleFlush(300, true);
     }
   };
 
@@ -747,17 +940,41 @@ export function setupAutoSync(
     }
   };
 
-  window.addEventListener('online', handleOnline);
+  // Continuous background retry loop while operations remain in queue
+  const retryInterval = setInterval(() => {
+    if (getOfflineQueueCount() === 0 || isSimulatedOffline() || isFlushing) return;
+    if (!isNetworkOnline()) {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        void tryFlushNow(true);
+      }
+      return;
+    }
+    if (isFirebaseReadyForSync()) {
+      void tryFlushNow(false);
+    }
+  }, 10000);
+
+  window.addEventListener('online', handleBrowserOnline);
   window.addEventListener(NETWORK_STATUS_EVENT, handleNetworkStatusChanged);
+  window.addEventListener('edugestor_cloud_auth_ready', handleCloudAuthReady);
+  window.addEventListener('edugestor_offline_queue_changed', handleQueueChanged);
+  window.addEventListener('focus', handleFocusOrVisibility);
+  document.addEventListener('visibilitychange', handleFocusOrVisibility);
   window.addEventListener('edugestor_enqueue_offline', handleEnqueueEvent);
 
   if (isNetworkOnline() && isFirebaseReadyForSync() && getOfflineQueueCount() > 0) {
-    setTimeout(handleOnline, 1000);
+    scheduleFlush(800, false);
   }
 
   return () => {
-    window.removeEventListener('online', handleOnline);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    clearInterval(retryInterval);
+    window.removeEventListener('online', handleBrowserOnline);
     window.removeEventListener(NETWORK_STATUS_EVENT, handleNetworkStatusChanged);
+    window.removeEventListener('edugestor_cloud_auth_ready', handleCloudAuthReady);
+    window.removeEventListener('edugestor_offline_queue_changed', handleQueueChanged);
+    window.removeEventListener('focus', handleFocusOrVisibility);
+    document.removeEventListener('visibilitychange', handleFocusOrVisibility);
     window.removeEventListener('edugestor_enqueue_offline', handleEnqueueEvent);
   };
 }

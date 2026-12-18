@@ -12,11 +12,32 @@
         "status": { "type": "string", "enum": ["approved", "pending", "rejected", "revoked"] },
         "teacherId": { "type": "string", "maxLength": 128 },
         "schoolName": { "type": "string", "maxLength": 200 },
+        "schoolId": { "type": "string", "maxLength": 128 },
+        "independentSchool": { "type": "boolean" },
         "turmas": { "type": "array" },
         "serverCreatedAt": { "type": "string", "format": "date-time" },
         "serverUpdatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "displayName", "role", "status", "teacherId", "schoolName", "turmas", "serverCreatedAt", "serverUpdatedAt"]
+    },
+    "School": {
+      "title": "School",
+      "description": "Diretoria de Ensino and Escola registry shared for educator onboarding and transfers",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 200 },
+        "diretoriaEnsino": { "type": "string", "maxLength": 120 },
+        "municipio": { "type": "string", "maxLength": 120 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "diretoriaEnsino", "municipio", "createdByUid", "createdByEmail", "createdAt", "serverCreatedAt"]
     },
     "Student": {
       "title": "Student",
@@ -68,6 +89,8 @@
         "name": { "type": "string", "maxLength": 150 },
         "role": { "type": "string", "enum": ["professor", "coordenador", "diretor", "vice-diretor", "admin-geral", "super-admin"] },
         "school": { "type": "object" },
+        "schoolId": { "type": "string", "maxLength": 128 },
+        "independentSchool": { "type": "boolean" },
         "disciplines": { "type": "array" },
         "turmas": { "type": "array" },
         "schedules": { "type": "string", "maxLength": 300 },
@@ -150,6 +173,7 @@
         "estrategiasAplicadas": { "type": "array" },
         "resultadoObtido": { "type": "string", "maxLength": 120 },
         "associatedStudentIds": { "type": "array" },
+        "schoolName": { "type": "string", "maxLength": 200 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "authorizedEmails": { "type": "array" },
         "ownerUid": { "type": "string", "maxLength": 128 },
@@ -177,9 +201,31 @@
         "serverUpdatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "scopeType", "scopeValue", "anoLetivo", "schoolName", "indicators", "ownerUid", "serverCreatedAt", "serverUpdatedAt"]
+    },
+    "StudentPhoto": {
+      "title": "StudentPhoto",
+      "description": "Compressed student profile avatar photo keyed by studentId and scoped by schoolName",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "photoDataUrl": { "type": "string", "maxLength": 90000 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedByName": { "type": "string", "maxLength": 150 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "serverCreatedAt": { "type": "string", "format": "date-time" },
+        "serverUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "studentId", "schoolName", "photoDataUrl", "updatedAt", "updatedByUid", "updatedByName", "ownerUid", "serverCreatedAt", "serverUpdatedAt"]
     }
   },
   "firestore": {
+    "/schools/{schoolId}": {
+      "schema": { "$ref": "#/entities/School" },
+      "description": "Publicly readable (verified email) registry of Diretorias de Ensino and Escolas"
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserAccount" },
       "description": "RBAC identity mapping keyed by Firebase Auth UID"
@@ -187,6 +233,10 @@
     "/students/{studentId}": {
       "schema": { "$ref": "#/entities/Student" },
       "description": "Collection of student dossiers with historical timeline custody"
+    },
+    "/studentPhotos/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentPhoto" },
+      "description": "School-scoped compressed student profile photos synchronized across school staff devices"
     },
     "/teachers/{teacherId}": {
       "schema": { "$ref": "#/entities/Teacher" },

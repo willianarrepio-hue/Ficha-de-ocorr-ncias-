@@ -2,8 +2,15 @@ import React, { useState, useMemo } from 'react';
 import { Student, Teacher, ClassObservation } from '../types';
 import { 
   BarChart2, Users, AlertTriangle, ShieldAlert, CheckCircle, 
-  TrendingUp, Award, Activity, Star, Calendar, MessageSquare 
+  TrendingUp, Activity, Star, Calendar, MessageSquare 
 } from 'lucide-react';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
+import {
+  areSameTurma,
+  dedupeTurmaNames,
+  getArchivedOnlyTurmaKeys,
+  normalizeTurmaText,
+} from '../utils/schoolDirectory';
 
 interface ClassDashboardProps {
   students: Student[];
@@ -18,17 +25,30 @@ export default function ClassDashboard({
   observations,
   onViewIntelligence
 }: ClassDashboardProps) {
-  const [selectedTurma, setSelectedTurma] = useState<string>(teacher.turmas[0] || '6ºA');
+  const turmaOptions = useMemo(() => {
+    const archivedKeys = getArchivedOnlyTurmaKeys(
+      teacher.school?.name,
+      teacher.role === 'super-admin'
+    );
+    return dedupeTurmaNames([
+      ...(teacher.turmas || []).filter((tm) => !archivedKeys.has(normalizeTurmaText(tm))),
+      ...students
+        .filter((s) => isStudentActiveInTurma(s) && s.turma && !archivedKeys.has(normalizeTurmaText(s.turma)))
+        .map((s) => s.turma),
+    ]);
+  }, [teacher.school?.name, teacher.role, teacher.turmas, students]);
+
+  const [selectedTurma, setSelectedTurma] = useState<string>(turmaOptions[0] || teacher.turmas[0] || '6ºA');
   const [selectedBimestre, setSelectedBimestre] = useState<string>('Todos');
 
-  // Filter observations and students by chosen Turma
+  // Filter observations and active students by chosen Turma
   const classStudents = useMemo(() => {
-    return students.filter(s => s.turma === selectedTurma);
+    return students.filter((s) => isStudentActiveInTurma(s) && areSameTurma(s.turma, selectedTurma));
   }, [students, selectedTurma]);
 
   const classObservations = useMemo(() => {
     return observations.filter(o => {
-      const matchTurma = o.turma === selectedTurma;
+      const matchTurma = areSameTurma(o.turma, selectedTurma);
       const matchBimestre = selectedBimestre === 'Todos' || o.bimestre === selectedBimestre;
       return matchTurma && matchBimestre;
     });
@@ -75,35 +95,6 @@ export default function ClassDashboard({
     };
   }, [classObservations]);
 
-  // Aggregate platforms engagement metrics from student list
-  const platformsAverages = useMemo(() => {
-    const total = classStudents.length || 1;
-    let alura = 0;
-    let leiaSp = 0;
-    let tarefaSp = 0;
-    let matific = 0;
-    let speak = 0;
-    let redacao = 0;
-
-    classStudents.forEach(s => {
-      alura += s.metrics?.alura || 0;
-      leiaSp += s.metrics?.leiaSp || 0;
-      tarefaSp += s.metrics?.tarefaSp || 0;
-      matific += s.metrics?.matific || 0;
-      speak += s.metrics?.speak || 0;
-      redacao += s.metrics?.redacaoPaulista || 0;
-    });
-
-    return {
-      alura: Math.round(alura / total),
-      leiaSp: Number((leiaSp / total).toFixed(1)),
-      tarefaSp: Math.round(tarefaSp / total),
-      matific: Math.round(matific / total),
-      speak: Math.round(speak / total),
-      redacao: Number((redacao / total).toFixed(1))
-    };
-  }, [classStudents]);
-
   // Coexistence summary: individual student timeline count
   const coexistenceMetrics = useMemo(() => {
     let totalOccurrences = 0;
@@ -126,16 +117,6 @@ export default function ClassDashboard({
     };
   }, [classStudents]);
 
-  // Seduc goals context
-  const goals = {
-    alura: 80, // %
-    leiaSp: 5.0, // books
-    tarefaSp: 85, // %
-    matific: 70, // medal count/progress
-    speak: 60, // points
-    redacao: 3.0 // publications
-  };
-
   return (
     <div className="space-y-6 text-xs" id="class-dashboard-container">
       {/* Header Filtros */}
@@ -155,7 +136,7 @@ export default function ClassDashboard({
               onChange={(e) => setSelectedTurma(e.target.value)}
               className="bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 focus:outline-hidden font-bold"
             >
-              {teacher.turmas.map(t => (
+              {turmaOptions.map(t => (
                 <option key={t} value={t}>{t}</option>
               ))}
             </select>
@@ -229,183 +210,77 @@ export default function ClassDashboard({
         </div>
       </div>
 
-      {/* Grid Detalhado: Rendimento das Plataformas e Análise Qualitativa */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        
-        {/* Plataformas Educacionais (Rendimento das Plataformas) */}
-        <div className="lg:col-span-2 bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-750 shadow-xs space-y-4">
-          <div>
-            <h4 className="font-bold text-slate-800 dark:text-white text-xs flex items-center gap-1">
-              <Award className="w-4 h-4 text-emerald-600" /> Rendimento e Metas das Plataformas Educacionais
-            </h4>
-            <p className="text-[10px] text-slate-500">Média de engajamento dos estudantes comparada às metas oficiais estabelecidas pela SEDUC-SP.</p>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {/* Alura */}
-            <div className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-2">
-              <div className="flex justify-between items-center text-[10px]">
-                <span className="font-bold text-slate-700 dark:text-slate-300">Alura (Cursos & Projetos)</span>
-                <span className="font-bold text-blue-600 dark:text-blue-400">{platformsAverages.alura}% / {goals.alura}%</span>
-              </div>
-              <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                <div 
-                  className={`h-full rounded-full transition-all duration-550 ${platformsAverages.alura >= goals.alura ? 'bg-emerald-500' : 'bg-amber-500'}`} 
-                  style={{ width: `${Math.min(100, (platformsAverages.alura / goals.alura) * 100)}%` }}
-                ></div>
-              </div>
-              <p className="text-[9px] text-slate-550">Meta bimetral de adesão aos módulos básicos de pensamento lógico.</p>
-            </div>
-
-            {/* Matific */}
-            <div className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-2">
-              <div className="flex justify-between items-center text-[10px]">
-                <span className="font-bold text-slate-700 dark:text-slate-300">Matific (Gamificação Matemática)</span>
-                <span className="font-bold text-blue-600 dark:text-blue-400">{platformsAverages.matific}% / {goals.matific}%</span>
-              </div>
-              <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                <div 
-                  className={`h-full rounded-full transition-all duration-550 ${platformsAverages.matific >= goals.matific ? 'bg-emerald-500' : 'bg-amber-500'}`} 
-                  style={{ width: `${Math.min(100, (platformsAverages.matific / goals.matific) * 100)}%` }}
-                ></div>
-              </div>
-              <p className="text-[9px] text-slate-550">Resolução de episódios didáticos e conquista de medalhas de bronze/prata.</p>
-            </div>
-
-            {/* Redação Paulista */}
-            <div className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-2">
-              <div className="flex justify-between items-center text-[10px]">
-                <span className="font-bold text-slate-700 dark:text-slate-300">Redação Paulista (Textos)</span>
-                <span className="font-bold text-blue-600 dark:text-blue-400">{platformsAverages.redacao} / {goals.redacao} red.</span>
-              </div>
-              <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                <div 
-                  className={`h-full rounded-full transition-all duration-550 ${platformsAverages.redacao >= goals.redacao ? 'bg-emerald-500' : 'bg-amber-500'}`} 
-                  style={{ width: `${Math.min(100, (platformsAverages.redacao / goals.redacao) * 100)}%` }}
-                ></div>
-              </div>
-              <p className="text-[9px] text-slate-550">Meta de produções dissertativas escritas entregues e avaliadas por bimestre.</p>
-            </div>
-
-            {/* Leia SP */}
-            <div className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-2">
-              <div className="flex justify-between items-center text-[10px]">
-                <span className="font-bold text-slate-700 dark:text-slate-300">Leia SP (Livros Lidos)</span>
-                <span className="font-bold text-blue-600 dark:text-blue-400">{platformsAverages.leiaSp} / {goals.leiaSp} liv.</span>
-              </div>
-              <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                <div 
-                  className={`h-full rounded-full transition-all duration-550 ${platformsAverages.leiaSp >= goals.leiaSp ? 'bg-emerald-500' : 'bg-amber-500'}`} 
-                  style={{ width: `${Math.min(100, (platformsAverages.leiaSp / goals.leiaSp) * 100)}%` }}
-                ></div>
-              </div>
-              <p className="text-[9px] text-slate-550">Contagem de obras literárias concluídas no acervo digital escolar.</p>
-            </div>
-
-            {/* Speak */}
-            <div className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-2">
-              <div className="flex justify-between items-center text-[10px]">
-                <span className="font-bold text-slate-700 dark:text-slate-300">Speak (Prática de Inglês Oral)</span>
-                <span className="font-bold text-blue-600 dark:text-blue-400">{platformsAverages.speak}% / {goals.speak}%</span>
-              </div>
-              <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                <div 
-                  className={`h-full rounded-full transition-all duration-550 ${platformsAverages.speak >= goals.speak ? 'bg-emerald-500' : 'bg-amber-500'}`} 
-                  style={{ width: `${Math.min(100, (platformsAverages.speak / goals.speak) * 100)}%` }}
-                ></div>
-              </div>
-              <p className="text-[9px] text-slate-550">Nível de pronúncia e completude de missões conversacionais em inglês.</p>
-            </div>
-
-            {/* Tarefas SP */}
-            <div className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-2">
-              <div className="flex justify-between items-center text-[10px]">
-                <span className="font-bold text-slate-700 dark:text-slate-300">Tarefa SP (Atividades de Apoio)</span>
-                <span className="font-bold text-blue-600 dark:text-blue-400">{platformsAverages.tarefaSp}% / {goals.tarefaSp}%</span>
-              </div>
-              <div className="w-full h-2.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                <div 
-                  className={`h-full rounded-full transition-all duration-550 ${platformsAverages.tarefaSp >= goals.tarefaSp ? 'bg-emerald-500' : 'bg-amber-500'}`} 
-                  style={{ width: `${Math.min(100, (platformsAverages.tarefaSp / goals.tarefaSp) * 100)}%` }}
-                ></div>
-              </div>
-              <p className="text-[9px] text-slate-550">Índice de resolução das atividades domiciliares postadas na central.</p>
-            </div>
-          </div>
+      {/* Análise Qualitativa das Observações (Largura Completa) */}
+      <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-750 shadow-xs space-y-4">
+        <div>
+          <h4 className="font-bold text-slate-800 dark:text-white text-xs flex items-center gap-1">
+            <Star className="w-4 h-4 text-amber-500" /> Padrões Comportamentais Recorrentes
+          </h4>
+          <p className="text-[10px] text-slate-500">Resultados qualitativos inferidos das observações pedagógicas salvas para a turma {selectedTurma}.</p>
         </div>
 
-        {/* Análises Qualitativas das Observações */}
-        <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-750 shadow-xs space-y-4">
-          <div>
-            <h4 className="font-bold text-slate-800 dark:text-white text-xs flex items-center gap-1">
-              <Star className="w-4 h-4 text-amber-500" /> Padrões Comportamentais Recorrentes
-            </h4>
-            <p className="text-[10px] text-slate-500">Resultados qualitativos inferidos das observações pedagógicas salvas.</p>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Pontos Fortes Mais Recorrentes */}
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800 space-y-1.5">
+            <span className="font-bold text-emerald-800 dark:text-emerald-400 uppercase tracking-wider text-[9px] block">Pontos Fortes Comuns</span>
+            <div className="flex flex-wrap gap-1.5">
+              {aggregates.topStrengths.length === 0 ? (
+                <span className="text-slate-400 italic text-[10px]">Aguardando dados...</span>
+              ) : (
+                aggregates.topStrengths.map(([item, count]) => (
+                  <span key={item} className="px-2 py-1 bg-emerald-50 dark:bg-emerald-950/20 text-emerald-900 dark:text-emerald-300 rounded-md font-semibold border border-emerald-200/40">
+                    {item} ({count}x)
+                  </span>
+                ))
+              )}
+            </div>
           </div>
 
-          <div className="space-y-3">
-            {/* Pontos Fortes Mais Recorrentes */}
-            <div>
-              <span className="font-bold text-emerald-800 dark:text-emerald-400 uppercase tracking-wider text-[9px]">Pontos Fortes Comuns</span>
-              <div className="mt-1 flex flex-wrap gap-1.5">
-                {aggregates.topStrengths.length === 0 ? (
-                  <span className="text-slate-400 italic text-[10px]">Aguardando dados...</span>
-                ) : (
-                  aggregates.topStrengths.map(([item, count]) => (
-                    <span key={item} className="px-2 py-1 bg-emerald-50 dark:bg-emerald-950/20 text-emerald-900 dark:text-emerald-300 rounded-md font-semibold border border-emerald-200/40">
-                      {item} ({count}x)
-                    </span>
-                  ))
-                )}
-              </div>
+          {/* Pontos de Atenção Mais Recorrentes */}
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800 space-y-1.5">
+            <span className="font-bold text-amber-800 dark:text-amber-400 uppercase tracking-wider text-[9px] block">Dificuldades & Atenção</span>
+            <div className="flex flex-wrap gap-1.5">
+              {aggregates.topAttentionPoints.length === 0 ? (
+                <span className="text-slate-400 italic text-[10px]">Aguardando dados...</span>
+              ) : (
+                aggregates.topAttentionPoints.map(([item, count]) => (
+                  <span key={item} className="px-2 py-1 bg-amber-50 dark:bg-amber-950/20 text-amber-950 dark:text-amber-300 rounded-md font-semibold border border-amber-200/40">
+                    {item} ({count}x)
+                  </span>
+                ))
+              )}
             </div>
+          </div>
 
-            {/* Pontos de Atenção Mais Recorrentes */}
-            <div>
-              <span className="font-bold text-amber-800 dark:text-amber-400 uppercase tracking-wider text-[9px]">Dificuldades & Atenção</span>
-              <div className="mt-1 flex flex-wrap gap-1.5">
-                {aggregates.topAttentionPoints.length === 0 ? (
-                  <span className="text-slate-400 italic text-[10px]">Aguardando dados...</span>
-                ) : (
-                  aggregates.topAttentionPoints.map(([item, count]) => (
-                    <span key={item} className="px-2 py-1 bg-amber-50 dark:bg-amber-950/20 text-amber-950 dark:text-amber-300 rounded-md font-semibold border border-amber-200/40">
-                      {item} ({count}x)
-                    </span>
-                  ))
-                )}
-              </div>
+          {/* Pontos Críticos Mais Recorrentes */}
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800 space-y-1.5">
+            <span className="font-bold text-rose-800 dark:text-rose-400 uppercase tracking-wider text-[9px] block">Pontos Críticos Registrados</span>
+            <div className="flex flex-wrap gap-1.5">
+              {aggregates.topCriticalPoints.length === 0 ? (
+                <span className="text-slate-400 italic text-[10px]">Nenhum ponto crítico recorrente</span>
+              ) : (
+                aggregates.topCriticalPoints.map(([item, count]) => (
+                  <span key={item} className="px-2 py-1 bg-rose-50 dark:bg-rose-950/20 text-rose-900 dark:text-rose-450 rounded-md font-semibold border border-rose-200/40">
+                    {item} ({count}x)
+                  </span>
+                ))
+              )}
             </div>
+          </div>
 
-            {/* Pontos Críticos Mais Recorrentes */}
-            <div>
-              <span className="font-bold text-rose-800 dark:text-rose-400 uppercase tracking-wider text-[9px]">Pontos Críticos Registrados</span>
-              <div className="mt-1 flex flex-wrap gap-1.5">
-                {aggregates.topCriticalPoints.length === 0 ? (
-                  <span className="text-slate-400 italic text-[10px]">Nenhum ponto crítico recorrente</span>
-                ) : (
-                  aggregates.topCriticalPoints.map(([item, count]) => (
-                    <span key={item} className="px-2 py-1 bg-rose-50 dark:bg-rose-950/20 text-rose-900 dark:text-rose-450 rounded-md font-semibold border border-rose-200/40">
-                      {item} ({count}x)
-                    </span>
-                  ))
-                )}
-              </div>
-            </div>
-
-            {/* Estratégias Mais Utilizadas */}
-            <div>
-              <span className="font-bold text-blue-800 dark:text-blue-400 uppercase tracking-wider text-[9px]">Metodologias & Estratégias Eficazes</span>
-              <div className="mt-1 flex flex-wrap gap-1.5">
-                {aggregates.topStrategies.length === 0 ? (
-                  <span className="text-slate-400 italic text-[10px]">Aguardando registros...</span>
-                ) : (
-                  aggregates.topStrategies.map(([item, count]) => (
-                    <span key={item} className="px-2 py-1 bg-blue-50 dark:bg-blue-950/20 text-blue-900 dark:text-blue-300 rounded-md font-semibold border border-blue-200/40">
-                      {item} ({count}x)
-                    </span>
-                  ))
-                )}
-              </div>
+          {/* Estratégias Mais Utilizadas */}
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800 space-y-1.5">
+            <span className="font-bold text-blue-800 dark:text-blue-400 uppercase tracking-wider text-[9px] block">Metodologias & Estratégias Eficazes</span>
+            <div className="flex flex-wrap gap-1.5">
+              {aggregates.topStrategies.length === 0 ? (
+                <span className="text-slate-400 italic text-[10px]">Aguardando registros...</span>
+              ) : (
+                aggregates.topStrategies.map(([item, count]) => (
+                  <span key={item} className="px-2 py-1 bg-blue-50 dark:bg-blue-950/20 text-blue-900 dark:text-blue-300 rounded-md font-semibold border border-blue-200/40">
+                    {item} ({count}x)
+                  </span>
+                ))
+              )}
             </div>
           </div>
         </div>

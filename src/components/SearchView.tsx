@@ -3,6 +3,7 @@ import { Student } from '../types';
 import { Sparkles, RefreshCw, Send, MessageSquare, AlertCircle } from 'lucide-react';
 import { postAiWithTimeout } from '../utils/aiClient';
 import { appAlert } from '../utils/appDialogs';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
 
 interface SearchViewProps {
   students: Student[];
@@ -25,9 +26,7 @@ export default function SearchView({ students }: SearchViewProps) {
 
   // Dynamic contextual analyzer reading directly from live app state (including SED CSV imports)
   const buildLocalContextualReport = (finalQuery: string): string => {
-    const activeStudents = students.filter(
-      (s) => s.status !== 'transferred_school' && s.status !== 'archived'
-    );
+    const activeStudents = students.filter(isStudentActiveInTurma);
     if (activeStudents.length === 0) {
       return `### Pesquisa Contextual Local\n\nNão há estudantes ativos carregados no momento para responder à pergunta *"${finalQuery}"*. Importe uma turma da SED ou cadastre estudantes na aba Alunos.`;
     }

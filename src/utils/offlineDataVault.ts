@@ -120,6 +120,14 @@ export async function loadClassObservationsFromVault(): Promise<ClassObservation
   return getVaultItem<ClassObservation[]>('class_observations');
 }
 
+export async function saveStudentPhotosToVault(photosMap: Record<string, string>): Promise<void> {
+  await putVaultItem('student_photos', photosMap);
+}
+
+export async function loadStudentPhotosFromVault(): Promise<Record<string, string> | null> {
+  return getVaultItem<Record<string, string>>('student_photos');
+}
+
 export async function saveGoalsToVault(
   scopedOverrides: ScopedGoalConfigDoc[],
   generalIndicators?: PlatformGoalIndicatorItem[]

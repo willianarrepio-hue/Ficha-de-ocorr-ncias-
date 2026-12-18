@@ -7,6 +7,13 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { postAiWithTimeout } from '../utils/aiClient';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
+import {
+  areSameTurma,
+  dedupeTurmaNames,
+  getArchivedOnlyTurmaKeys,
+  normalizeTurmaText,
+} from '../utils/schoolDirectory';
 
 interface PedagogicalIntelligencePanelProps {
   students: Student[];
@@ -54,7 +61,20 @@ export default function PedagogicalIntelligencePanel({
   teacher, 
   observations 
 }: PedagogicalIntelligencePanelProps) {
-  const [selectedTurma, setSelectedTurma] = useState<string>(teacher.turmas[0] || '6ºA');
+  const turmaOptions = useMemo(() => {
+    const archivedKeys = getArchivedOnlyTurmaKeys(
+      teacher.school?.name,
+      teacher.role === 'super-admin'
+    );
+    return dedupeTurmaNames([
+      ...(teacher.turmas || []).filter((tm) => !archivedKeys.has(normalizeTurmaText(tm))),
+      ...students
+        .filter((s) => isStudentActiveInTurma(s) && s.turma && !archivedKeys.has(normalizeTurmaText(s.turma)))
+        .map((s) => s.turma),
+    ]);
+  }, [teacher.school?.name, teacher.role, teacher.turmas, students]);
+
+  const [selectedTurma, setSelectedTurma] = useState<string>(turmaOptions[0] || teacher.turmas[0] || '6ºA');
   const [selectedBimestre, setSelectedBimestre] = useState<string>('2º Bimestre');
   const [loading, setLoading] = useState<boolean>(false);
   const [intelligence, setIntelligence] = useState<IntelligenceData | null>(null);
@@ -89,13 +109,13 @@ export default function PedagogicalIntelligencePanel({
     }
   }, [selectedTurma, selectedBimestre]);
 
-  // Filter students & observations for local calculations/fallbacks
+  // Filter active students & observations for local calculations/fallbacks
   const classStudents = useMemo(() => {
-    return students.filter(s => s.turma === selectedTurma);
+    return students.filter((s) => isStudentActiveInTurma(s) && areSameTurma(s.turma, selectedTurma));
   }, [students, selectedTurma]);
 
   const classObservations = useMemo(() => {
-    return observations.filter(o => o.turma === selectedTurma);
+    return observations.filter((o) => areSameTurma(o.turma, selectedTurma));
   }, [observations, selectedTurma]);
 
   // API Call to generate intelligence panel insights
@@ -262,7 +282,7 @@ export default function PedagogicalIntelligencePanel({
               onChange={(e) => setSelectedTurma(e.target.value)}
               className="bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 focus:outline-hidden font-bold"
             >
-              {teacher.turmas.map(t => (
+              {turmaOptions.map(t => (
                 <option key={t} value={t}>{t}</option>
               ))}
             </select>

@@ -2,12 +2,14 @@ import { FieldValue, Timestamp } from 'firebase/firestore';
 import { Student, Teacher, TurmaData, AuditLog, ClassObservation, ScopedGoalConfigDoc } from './types';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
+  buildProfessorStudentUpdatePatch,
   buildStudentPayload,
   buildTeacherPayload,
   buildTurmaPayload,
   buildAuditLogPayload,
   buildClassObservationPayload,
   buildPlatformGoalPayload,
+  buildStudentPhotoPayload,
 } from './firebase';
 import {
   isNetworkOnline,
@@ -22,6 +24,12 @@ import {
   computeStudentConflictDiffs,
   mergeStudentNonConflicting,
 } from './offlineSync';
+import {
+  DELETED_ACCOUNTS_STORAGE_KEY,
+  isProtectedBootstrapProfile,
+  isSuperAdminSimulatingProfile,
+  removeTeacherFromLocalRosters,
+} from './utils/accountDeletion';
 
 export interface RuleTestCaseResult {
   id: string;
@@ -211,10 +219,36 @@ function validatePlatformGoalDoc(data: Record<string, any>): boolean {
   return true;
 }
 
+function validateStudentPhotoDoc(data: Record<string, any>): boolean {
+  const required = ['id', 'studentId', 'schoolName', 'photoDataUrl', 'updatedAt', 'updatedByUid', 'updatedByName', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt'];
+  const allowed = required;
+  if (!hasAllKeys(data, required) || !hasOnlyKeys(data, allowed)) return false;
+  if (typeof data.id !== 'string' || data.id.length < 1 || data.id.length > 128) return false;
+  if (typeof data.studentId !== 'string' || data.studentId !== data.id) return false;
+  if (typeof data.schoolName !== 'string' || data.schoolName.length < 1 || data.schoolName.length > 200) return false;
+  if (typeof data.photoDataUrl !== 'string' || data.photoDataUrl.length < 30 || data.photoDataUrl.length > 90000) return false;
+  if (
+    !data.photoDataUrl.startsWith('data:image/webp;base64,') &&
+    !data.photoDataUrl.startsWith('data:image/jpeg;base64,') &&
+    !data.photoDataUrl.startsWith('data:image/png;base64,')
+  ) {
+    return false;
+  }
+  if (!isTimestampLike(data.serverCreatedAt) || !isTimestampLike(data.serverUpdatedAt)) return false;
+  return true;
+}
+
 function evaluateStudentGet(auth: MockAuthContext | null, userDoc: MockUserDoc | null, studentId: string, existingStudent: Record<string, any>): 'ALLOW' | 'DENY' {
   if (!isVerified(auth) || !VALID_ID_REGEX.test(studentId)) return 'DENY';
   if (isAdminUser(auth, userDoc)) return 'ALLOW';
-  if (isApprovedProfessor(auth, userDoc) && userDoc!.turmas.includes(existingStudent.turma)) return 'ALLOW';
+  const email = auth!.email!.toLowerCase().trim();
+  const hasEmailGrant =
+    Array.isArray(existingStudent.authorizedEmails) &&
+    existingStudent.authorizedEmails.length <= 30 &&
+    existingStudent.authorizedEmails.includes(email);
+  if (isApprovedProfessor(auth, userDoc) && (userDoc!.turmas.includes(existingStudent.turma) || hasEmailGrant)) {
+    return 'ALLOW';
+  }
   return 'DENY';
 }
 
@@ -243,8 +277,13 @@ function evaluateStudentUpdate(
   if (incoming.id !== existing.id || !ownerOk || !createdOk) return 'DENY';
   if (incoming.serverUpdatedAt !== '__REQUEST_TIME__') return 'DENY';
   if (admin) return 'ALLOW';
-  if (isApprovedProfessor(auth, userDoc) && userDoc!.turmas.includes(existing.turma)) {
-    const allowedDiff = new Set(['timeline', 'platformStatus', 'pendingPlatforms', 'platformStatusUpdatedAt', 'platformStatusUpdatedBy', 'metrics', 'generalObservations', 'updatedAt', 'serverUpdatedAt']);
+  const email = auth!.email!.toLowerCase().trim();
+  const hasEmailGrant =
+    Array.isArray(existing.authorizedEmails) &&
+    existing.authorizedEmails.length <= 30 &&
+    existing.authorizedEmails.includes(email);
+  if (isApprovedProfessor(auth, userDoc) && (userDoc!.turmas.includes(existing.turma) || hasEmailGrant)) {
+    const allowedDiff = new Set(['timeline', 'platformStatus', 'pendingPlatforms', 'platformStatusUpdatedAt', 'platformStatusUpdatedBy', 'metrics', 'generalObservations', 'aeeProfile', 'specialNeeds', 'updatedAt', 'serverUpdatedAt']);
     const allKeys = new Set([...Object.keys(existing), ...Object.keys(incoming)]);
     for (const k of allKeys) {
       if (JSON.stringify(existing[k]) !== JSON.stringify(incoming[k]) && !allowedDiff.has(k)) {
@@ -303,6 +342,31 @@ function evaluateTurmaUpdate(
   if (incoming.id !== existing.id || !ownerOk || !serverCreatedOk || !createdOk) return 'DENY';
   if (incoming.serverUpdatedAt !== '__REQUEST_TIME__') return 'DENY';
   return 'ALLOW';
+}
+
+function evaluateUserDelete(
+  auth: MockAuthContext | null,
+  userDoc: MockUserDoc | null,
+  targetUserId: string
+): 'ALLOW' | 'DENY' {
+  if (!isVerified(auth) || !VALID_ID_REGEX.test(targetUserId)) return 'DENY';
+  if (isAdminUser(auth, userDoc)) return 'ALLOW';
+  if (auth!.uid === targetUserId && !isBootstrap(auth)) return 'ALLOW';
+  return 'DENY';
+}
+
+function evaluateTeacherDelete(
+  auth: MockAuthContext | null,
+  userDoc: MockUserDoc | null,
+  teacherId: string,
+  existingTeacher: MockTeacherDoc | null
+): 'ALLOW' | 'DENY' {
+  if (!isVerified(auth) || !VALID_ID_REGEX.test(teacherId)) return 'DENY';
+  if (isAdminUser(auth, userDoc)) return 'ALLOW';
+  if (!existingTeacher || isBootstrap(auth)) return 'DENY';
+  const email = auth!.email!.toLowerCase().trim();
+  if (existingTeacher.authUid === auth!.uid || existingTeacher.email === email) return 'ALLOW';
+  return 'DENY';
 }
 
 export function runComprehensiveSecurityAndOfflineAudit(rulesSourceText?: string): RulesAuditSummary {
@@ -433,6 +497,36 @@ export function runComprehensiveSecurityAndOfflineAudit(rulesSourceText?: string
       timeline: [{ id: 'ev_1', date: new Date().toISOString(), type: 'ocorrência', title: 'Pendência de Plataformas', description: 'Busca ativa', author: 'Maria', authorRole: 'professor' }],
     }),
     'Campos permitidos na regra de atualização pedagógica do professor.'
+  );
+
+  // P3b: Professor updates student matched via authorizedEmails (e.g. "6A" vs "6ºA") using buildProfessorStudentUpdatePatch
+  const baseStudent6ASlug = {
+    ...baseStudent6A,
+    turma: '6A',
+    authorizedEmails: ['willian.arrepio@gmail.com', 'prof.maria@escola.sp.gov.br'],
+  };
+  const profPatchKeysAllowed = new Set(['timeline', 'platformStatus', 'pendingPlatforms', 'platformStatusUpdatedAt', 'platformStatusUpdatedBy', 'metrics', 'generalObservations', 'aeeProfile', 'specialNeeds', 'updatedAt', 'serverUpdatedAt']);
+  const builtProfPatch = buildProfessorStudentUpdatePatch({
+    ...(baseStudent6ASlug as any),
+    timeline: [{ id: 'ev_patch_1', date: '2026-12-16', category: 'Aprendizagem', text: 'Registro via ficha.' }],
+    aeeProfile: { hasPei: true, adaptations: 'Tempo estendido' },
+    specialNeeds: 'TEA',
+  });
+  const profPatchOnlySafeKeys = Object.keys(builtProfPatch).every((k) => profPatchKeysAllowed.has(k));
+  const mergedViaPatch = {
+    ...baseStudent6ASlug,
+    ...builtProfPatch,
+    serverUpdatedAt: '__REQUEST_TIME__',
+  };
+  addCase(
+    'rbac_3b',
+    'professor_vs_gestao',
+    'Professor lança registro na ficha com patch parcial mesmo com variação de grafia de turma (6A vs 6ºA)',
+    'Professor (6ºA)',
+    'updateDoc /students/st_1 (buildProfessorStudentUpdatePatch)',
+    'ALLOW',
+    profPatchOnlySafeKeys ? evaluateStudentUpdate(profAuth, profUser, 'st_1', baseStudent6ASlug, mergedViaPatch) : 'DENY',
+    'Patch parcial do professor nunca envia authorizedEmails/schoolName/ownerUid e é aceito via authorizedEmails.'
   );
 
   // P4: Professor tries to change student RA or transfer status
@@ -592,6 +686,89 @@ export function runComprehensiveSecurityAndOfflineAudit(rulesSourceText?: string
       }
     ),
     'createdAt permanece imutável após a criação da turma.'
+  );
+
+  // P7: Excluir Conta visibility & SuperAdmin simulation protection
+  const simulatedDiretora: Teacher = {
+    id: 'dir_sandra',
+    name: 'Diretora Sandra Mendes',
+    role: 'diretor',
+    school: { name: 'E.E. Prof Alcides', diretoriaEnsino: 'Centro-Sul', municipio: 'São Paulo' },
+    disciplines: ['Gestão Escolar'],
+    turmas: ['6ºA'],
+    email: 'sandra@escola.sp.gov.br',
+    status: 'approved',
+  };
+  const realDiretoraAuth: MockAuthContext = {
+    uid: 'uid_dir_sandra',
+    email: 'sandra@escola.sp.gov.br',
+    emailVerified: true,
+  };
+  const realDiretoraUser: MockUserDoc = {
+    uid: 'uid_dir_sandra',
+    email: 'sandra@escola.sp.gov.br',
+    role: 'diretor',
+    status: 'approved',
+    turmas: ['6ºA'],
+    teacherId: 'dir_sandra',
+    serverCreatedAt: 'TS_1',
+  };
+  const superAdminRealTeacher: Teacher = {
+    id: 'dev_willian',
+    name: 'Willian Arrepio',
+    role: 'super-admin',
+    school: { name: 'E.E. Prof Alcides', diretoriaEnsino: 'Centro-Sul', municipio: 'São Paulo' },
+    disciplines: ['Tecnologia'],
+    turmas: ['6ºA'],
+    email: BOOTSTRAP_ADMIN_EMAIL,
+    status: 'approved',
+  };
+
+  const buttonVisibleForSimulatedDiretora =
+    isSuperAdminSimulatingProfile(simulatedDiretora, BOOTSTRAP_ADMIN_EMAIL, BOOTSTRAP_ADMIN_EMAIL) &&
+    !isProtectedBootstrapProfile(simulatedDiretora, BOOTSTRAP_ADMIN_EMAIL, BOOTSTRAP_ADMIN_EMAIL);
+  const buttonVisibleForRealDiretora = !isProtectedBootstrapProfile(
+    simulatedDiretora,
+    'sandra@escola.sp.gov.br',
+    BOOTSTRAP_ADMIN_EMAIL
+  );
+  const bootstrapRemainsProtected = isProtectedBootstrapProfile(
+    superAdminRealTeacher,
+    BOOTSTRAP_ADMIN_EMAIL,
+    BOOTSTRAP_ADMIN_EMAIL
+  );
+  addCase(
+    'rbac_12',
+    'professor_vs_gestao',
+    'Botão "Excluir Minha Conta" visível para Diretora/Professor (real e em simulação) e bloqueado só na Conta Matriz',
+    'Diretora / SuperAdmin',
+    'isProtectedBootstrapProfile()',
+    'PASS',
+    buttonVisibleForSimulatedDiretora && buttonVisibleForRealDiretora && bootstrapRemainsProtected ? 'PASS' : 'FAIL',
+    `Simulação=${buttonVisibleForSimulatedDiretora}; Diretora real=${buttonVisibleForRealDiretora}; Matriz protegida=${bootstrapRemainsProtected}.`
+  );
+
+  // P8: Firestore rules allow own /users & /teachers delete, deny deleting another user's account
+  const ownUserDel = evaluateUserDelete(realDiretoraAuth, realDiretoraUser, 'uid_dir_sandra');
+  const otherProfDelUser = evaluateUserDelete(profAuth, profUser, 'uid_dir_sandra');
+  const ownTeacherDel = evaluateTeacherDelete(profAuth, profUser, 't_maria', baseTeacherMaria);
+  const otherTeacherDel = evaluateTeacherDelete(profAuth, profUser, 'dir_sandra', {
+    ...baseTeacherMaria,
+    id: 'dir_sandra',
+    email: 'sandra@escola.sp.gov.br',
+    authUid: 'uid_dir_sandra',
+  });
+  addCase(
+    'rbac_13',
+    'professor_vs_gestao',
+    'Regra permite exclusão da própria conta (/users e /teachers) e bloqueia exclusão de terceiros',
+    'Diretora / Professor',
+    'delete /users/{uid} & /teachers/{id}',
+    'PASS',
+    ownUserDel === 'ALLOW' && ownTeacherDel === 'ALLOW' && otherProfDelUser === 'DENY' && otherTeacherDel === 'DENY'
+      ? 'PASS'
+      : 'FAIL',
+    `Próp. user=${ownUserDel}; Próp. teacher=${ownTeacherDel}; Terceiro user=${otherProfDelUser}; Terceiro teacher=${otherTeacherDel}.`
   );
 
   // --- 2. DIRTY DOZEN ADVERSARIAL ATTACKS ---
@@ -949,28 +1126,49 @@ export function runComprehensiveSecurityAndOfflineAudit(rulesSourceText?: string
     'Metas pedagógicas por escopo compatíveis com isolamento por schoolName.'
   );
 
-  // --- 4. OFFLINE QUEUE, CONFLICTS & RECOVERY VERIFICATION ---
+  const builtPhoto = buildStudentPhotoPayload({
+    studentId: 'st_contract_1',
+    schoolName: 'E.E. Prof Alcides',
+    photoDataUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
+    updatedByName: 'Prof. Contrato',
+  });
+  const photoContractOk = validateStudentPhotoDoc({ ...builtPhoto, ownerUid: 'uid_test' });
+  const photoInvalidPrefixRejected = !validateStudentPhotoDoc({
+    ...builtPhoto,
+    ownerUid: 'uid_test',
+    photoDataUrl: 'https://evil.example.com/photo.jpg',
+  });
+  addCase(
+    'contract_7',
+    'payload_contract',
+    'Contrato buildStudentPhotoPayload() compatível com isValidStudentPhoto() em firestore.rules',
+    'App SDK',
+    'buildStudentPhotoPayload()',
+    'PASS',
+    photoContractOk && photoInvalidPrefixRejected ? 'PASS' : 'FAIL',
+    'Foto otimizada em data:image/* aceita dentro do limite e URLs externas rejeitadas.'
+  );
+
+  // --- 4. RETRY QUEUE, CONFLICTS & RECOVERY VERIFICATION ---
   if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-    const prevSimulated = isSimulatedOffline();
     const prevQueueRaw = localStorage.getItem('edugestor_offline_queue');
     try {
       clearOfflineQueue();
-      setSimulatedOffline(true);
-      const networkBlockedWhileOffline = !isNetworkOnline();
+      const onlineAvailable = isNetworkOnline();
 
       const baseMeta = {
         baseUpdatedAt: '2026-05-10T09:00:00Z',
         baseSnapshot: extractStudentScalarSnapshot(sampleStudent),
       };
-      enqueueOfflineOperation('save_student', sampleStudent, 'Teste offline: Prontuário', {
+      enqueueOfflineOperation('save_student', sampleStudent, 'Teste reenvio: Prontuário', {
         baseUpdatedAt: baseMeta.baseUpdatedAt,
         baseSnapshot: baseMeta.baseSnapshot,
       });
-      enqueueOfflineOperation('save_audit_log', sampleLog, 'Teste offline: Auditoria');
+      enqueueOfflineOperation('save_audit_log', sampleLog, 'Teste reenvio: Auditoria');
       enqueueOfflineOperation(
         'save_student',
         { ...sampleStudent, platformStatus: 'nao' },
-        'Teste offline: Prontuário atualizado (dedupe)',
+        'Teste reenvio: Prontuário atualizado (dedupe)',
         { baseUpdatedAt: '2026-05-10T10:30:00Z' }
       );
 
@@ -984,20 +1182,20 @@ export function runComprehensiveSecurityAndOfflineAudit(rulesSourceText?: string
       addCase(
         'offline_1',
         'offline_sync',
-        'Modo Offline bloqueia envio imediato, enfileira com deduplicação e preserva baseUpdatedAt inicial',
-        'Usuário Offline',
+        'Fila automática de reenvio deduplica operações e preserva baseUpdatedAt inicial (sem bloqueio offline manual)',
+        'Sistema Online',
         'enqueueOfflineOperation()',
         'PASS',
-        networkBlockedWhileOffline && dedupedCorrectly ? 'PASS' : 'FAIL',
-        `Rede reportada offline=${networkBlockedWhileOffline}; itens na fila=${queued.length}; baseUpdatedAt preservado=${studentQueued?.baseUpdatedAt}.`
+        !isSimulatedOffline() && dedupedCorrectly ? 'PASS' : 'FAIL',
+        `Modo simulado desativado=${!isSimulatedOffline()} (rede=${onlineAvailable}); itens na fila=${queued.length}; baseUpdatedAt preservado=${studentQueued?.baseUpdatedAt}.`
       );
 
       const localEdited: Student = {
         ...sampleStudent,
-        generalObservations: 'Anotação local offline',
+        generalObservations: 'Anotação local pendente',
         timeline: [
           ...sampleStudent.timeline,
-          { id: 'ev_local_new', date: '2026-05-11', category: 'Aprendizagem', text: 'Evento criado offline.' },
+          { id: 'ev_local_new', date: '2026-05-11', category: 'Aprendizagem', text: 'Evento pendente de reenvio.' },
         ],
       };
       const remoteEdited: Student = {
@@ -1019,20 +1217,59 @@ export function runComprehensiveSecurityAndOfflineAudit(rulesSourceText?: string
         'offline_2',
         'offline_sync',
         'Detecção de conflito por campo + mesclagem aditiva sem perder eventos de linha do tempo',
-        'Sincronização Offline',
+        'Sincronização em Nuvem',
         'computeStudentConflictDiffs() & mergeStudentNonConflicting()',
         'PASS',
         conflictDetectedAndMerged ? 'PASS' : 'FAIL',
         `Conflitos detectados=${diffs.length}; eventos preservados na mescla=${merged.timeline.length}.`
       );
     } finally {
-      setSimulatedOffline(prevSimulated);
+      setSimulatedOffline(false);
       if (prevQueueRaw !== null) {
         localStorage.setItem('edugestor_offline_queue', prevQueueRaw);
         window.dispatchEvent(new CustomEvent('edugestor_offline_queue_changed', { detail: JSON.parse(prevQueueRaw).length }));
       } else {
         clearOfflineQueue();
       }
+    }
+
+    // Verify local account removal preserves student timelines & observations completely
+    const prevActiveUsersRaw = localStorage.getItem('edugestor_active_users');
+    const prevStudentsRaw = localStorage.getItem('edugestor_students');
+    const prevDeletedRaw = localStorage.getItem(DELETED_ACCOUNTS_STORAGE_KEY);
+    try {
+      const tempUsers: Teacher[] = [superAdminRealTeacher, simulatedDiretora];
+      const tempStudents: Student[] = [sampleStudent];
+      localStorage.setItem('edugestor_active_users', JSON.stringify(tempUsers));
+      localStorage.setItem('edugestor_students', JSON.stringify(tempStudents));
+
+      removeTeacherFromLocalRosters(simulatedDiretora, BOOTSTRAP_ADMIN_EMAIL, 'uid_dir_sandra');
+
+      const afterUsers = JSON.parse(localStorage.getItem('edugestor_active_users') || '[]') as Teacher[];
+      const afterStudents = JSON.parse(localStorage.getItem('edugestor_students') || '[]') as Student[];
+      const preservedStudentHistory =
+        afterUsers.every((u) => u.id !== 'dir_sandra') &&
+        afterUsers.some((u) => u.id === 'dev_willian') &&
+        afterStudents.length === 1 &&
+        afterStudents[0].timeline.length === sampleStudent.timeline.length;
+
+      addCase(
+        'offline_3',
+        'offline_sync',
+        'Exclusão local de conta remove acesso do usuário e preserva 100% do histórico dos estudantes',
+        'Exclusão LGPD',
+        'removeTeacherFromLocalRosters()',
+        'PASS',
+        preservedStudentHistory ? 'PASS' : 'FAIL',
+        `Usuários restantes=${afterUsers.length}; prontuários preservados=${afterStudents.length}; eventos na timeline=${afterStudents[0]?.timeline?.length || 0}.`
+      );
+    } finally {
+      if (prevActiveUsersRaw !== null) localStorage.setItem('edugestor_active_users', prevActiveUsersRaw);
+      else localStorage.removeItem('edugestor_active_users');
+      if (prevStudentsRaw !== null) localStorage.setItem('edugestor_students', prevStudentsRaw);
+      else localStorage.removeItem('edugestor_students');
+      if (prevDeletedRaw !== null) localStorage.setItem(DELETED_ACCOUNTS_STORAGE_KEY, prevDeletedRaw);
+      else localStorage.removeItem(DELETED_ACCOUNTS_STORAGE_KEY);
     }
   }
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Student, StudentAeeProfile, TimelineEvent, EventCategory, Teacher, EventVersion } from '../types';
 import { ResponsiveContainer, LineChart, Line, Tooltip as RechartsTooltip } from 'recharts';
 import { recordAuditLog } from '../firebase';
@@ -48,10 +48,10 @@ import {
   ChevronUp,
   HeartPulse
 } from 'lucide-react';
-import { PrintReportButton, triggerInDomA4Print } from './PrintReportButton';
+import { PrintReportButton, openHtmlInNewTabAndPrint, triggerInDomA4Print } from './PrintReportButton';
 import ExportSedModal from './ExportSedModal';
 import ImportSedModal from './ImportSedModal';
-import { canImportSedRoster } from '../utils/sedCsvImporter';
+import { canImportSedRoster, isStudentActiveInTurma } from '../utils/sedCsvImporter';
 import WhatsAppNotificationModal from './WhatsAppNotificationModal';
 import TransferStudentModal from './TransferStudentModal';
 import ParecerBimestralPanel from './ParecerBimestralPanel';
@@ -66,6 +66,20 @@ import {
 import { postAiWithTimeout } from '../utils/aiClient';
 import { appAlert, appConfirm } from '../utils/appDialogs';
 import { MediaRefsViewer } from './OfflineMediaGallery';
+import {
+  areSameTurma,
+  belongsToSchool,
+  canonicalizeSchoolName,
+  canonicalizeTurmaLabel,
+  compareTurmaNames,
+  dedupeTurmaNames,
+  DEFAULT_SCHOOL_NAME,
+  getArchivedOnlyTurmaKeys,
+  normalizeTurmaText,
+} from '../utils/schoolDirectory';
+import { isManagementProfile } from '../utils/navigationConfig';
+import StudentAvatar, { StudentNeonLegend } from './StudentAvatar';
+import { getStudentNeonStatus } from '../utils/studentAvatar';
 
 
 
@@ -76,6 +90,9 @@ interface AlunosViewProps {
   setSelectedStudent: (student: Student | null) => void;
   onOpenFastObserve: (student: Student) => void;
   teacher: Teacher;
+  savingStudentPhotoId?: string | null;
+  onUpdateStudentPhoto?: (student: Student, dataUrl: string) => Promise<void>;
+  onRemoveStudentPhoto?: (student: Student) => Promise<void>;
 }
 
 export type SeducPlatformKey = 'tarefaSp' | 'matific' | 'redacaoPaulista' | 'leiaSp' | 'alura' | 'speak';
@@ -103,28 +120,139 @@ export const generateDefaultPlatformText = (
   return `Apontamento pedagógico de ${statusStr} nas plataformas digitais da Secretaria da Educação: ${listStr}. Registrada busca ativa pedagógica para recuperação das tarefas, conscientização do estudante e alinhamento institucional com os responsáveis pelo(a) estudante ${studentName}.`;
 };
 
-const getDynamicTurmas = (): string[] => {
+export const getDynamicTurmas = (
+  teacher?: Teacher,
+  studentsList?: Student[],
+  includeArchivedTabTurmas = false
+): string[] => {
+  const isSuperAdmin =
+    teacher?.role === 'super-admin' ||
+    teacher?.email?.toLowerCase().trim() === 'willian.arrepio@gmail.com';
+  const archivedOnlyKeys = getArchivedOnlyTurmaKeys(teacher?.school?.name, isSuperAdmin);
   const saved = localStorage.getItem('edugestor_turmas');
+  let activeFromStorage: string[] = [];
   if (saved) {
     try {
       const parsed = JSON.parse(saved);
-      const activeNames = parsed
-        .filter((t: any) => t.status === 'active')
-        .map((t: any) => t.name);
-      if (activeNames.length > 0) return activeNames;
+      activeFromStorage = parsed
+        .filter(
+          (t: any) =>
+            t.status === 'active' &&
+            (isSuperAdmin ||
+              !teacher?.school?.name ||
+              belongsToSchool(t.schoolName, teacher.school.name))
+        )
+        .map((t: any) => t.name)
+        .filter(Boolean);
     } catch (e) {
       console.error(e);
     }
   }
+
+  const fromStudents = Array.isArray(studentsList)
+    ? studentsList
+        .filter((s) => {
+          if (!s?.turma) return false;
+          const sameSchool =
+            isSuperAdmin ||
+            !teacher?.school?.name ||
+            belongsToSchool(s.schoolName, teacher.school.name);
+          if (!sameSchool) return false;
+          if (includeArchivedTabTurmas) {
+            return !isStudentActiveInTurma(s);
+          }
+          return (
+            isStudentActiveInTurma(s) &&
+            !archivedOnlyKeys.has(normalizeTurmaText(s.turma))
+          );
+        })
+        .map((s) => s.turma)
+    : [];
+
+  if (teacher?.role === 'professor' && !isSuperAdmin) {
+    let teacherTurmasSource = Array.isArray(teacher.turmas) ? teacher.turmas : [];
+    try {
+      const rawUsers = localStorage.getItem('edugestor_active_users');
+      if (rawUsers) {
+        const parsedUsers = JSON.parse(rawUsers);
+        if (Array.isArray(parsedUsers)) {
+          const emailLower = teacher.email?.toLowerCase().trim() || '';
+          const freshUser = parsedUsers.find(
+            (u: any) =>
+              (teacher.id && u?.id === teacher.id) ||
+              (emailLower && String(u?.email || '').toLowerCase().trim() === emailLower)
+          );
+          if (freshUser && Array.isArray(freshUser.turmas) && freshUser.turmas.length > 0) {
+            teacherTurmasSource = freshUser.turmas;
+          }
+        }
+      }
+    } catch {
+      // ignore local active users read error
+    }
+
+    const profActiveTurmas = teacherTurmasSource.filter(
+      (tm) => includeArchivedTabTurmas || !archivedOnlyKeys.has(normalizeTurmaText(tm))
+    );
+    if (teacher.independentSchool) {
+      return dedupeTurmaNames([...activeFromStorage, ...profActiveTurmas, ...fromStudents]);
+    }
+    return dedupeTurmaNames([...profActiveTurmas, ...fromStudents]);
+  }
+
+  const mergedAll = dedupeTurmaNames(
+    includeArchivedTabTurmas ? [...fromStudents] : [...activeFromStorage, ...fromStudents]
+  );
+  if (mergedAll.length > 0) return mergedAll;
+  if (includeArchivedTabTurmas) return [];
+  if (teacher?.school?.name && !belongsToSchool(teacher.school.name, DEFAULT_SCHOOL_NAME)) {
+    return Array.isArray(teacher.turmas)
+      ? dedupeTurmaNames(
+          teacher.turmas.filter((tm) => !archivedOnlyKeys.has(normalizeTurmaText(tm)))
+        )
+      : [];
+  }
   return ['6ºA', '6ºB', '7ºA', '8ºA', '9ºA'];
 };
 
-export default function AlunosView({ students, setStudents, selectedStudent, setSelectedStudent, onOpenFastObserve, teacher }: AlunosViewProps) {
+export default function AlunosView({
+  students,
+  setStudents,
+  selectedStudent,
+  setSelectedStudent,
+  onOpenFastObserve,
+  teacher,
+  savingStudentPhotoId,
+  onUpdateStudentPhoto,
+  onRemoveStudentPhoto,
+}: AlunosViewProps) {
+  const [turmasSyncTick, setTurmasSyncTick] = useState(0);
   const [selectedTurma, setSelectedTurma] = useState<string>(() => {
-    const dynamic = getDynamicTurmas();
-    return dynamic.includes('6ºA') ? '6ºA' : (dynamic[0] || 'Todas');
+    const dynamic = getDynamicTurmas(teacher, students, false);
+    if (dynamic.length === 0) return 'Todas';
+    return dynamic.find((t) => areSameTurma(t, '6ºA')) || dynamic[0];
   });
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const studentTurmasSignature = students
+    .map((s) => `${s.id}:${canonicalizeTurmaLabel(s.turma)}:${s.status || ''}`)
+    .join('|');
+
+  useEffect(() => {
+    const handleTurmasUpdated = () => setTurmasSyncTick((v) => v + 1);
+    window.addEventListener('edugestor_turmas_updated', handleTurmasUpdated);
+    window.addEventListener('edugestor_active_users_updated', handleTurmasUpdated);
+    return () => {
+      window.removeEventListener('edugestor_turmas_updated', handleTurmasUpdated);
+      window.removeEventListener('edugestor_active_users_updated', handleTurmasUpdated);
+    };
+  }, []);
+
+  useEffect(() => {
+    const dynamic = getDynamicTurmas(teacher, students, false);
+    if (selectedTurma !== 'Todas' && !dynamic.some((t) => areSameTurma(t, selectedTurma))) {
+      setSelectedTurma(dynamic.length > 0 ? (dynamic.find((t) => areSameTurma(t, '6ºA')) || dynamic[0]) : 'Todas');
+    }
+  }, [teacher?.id, teacher?.role, teacher?.school?.name, JSON.stringify(teacher?.turmas || []), studentTurmasSignature, turmasSyncTick]);
 
   // Rectification/Editing states
   const [editingEventId, setEditingEventId] = useState<string | null>(null);
@@ -170,9 +298,10 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
   const [deleteReason, setDeleteReason] = useState<string>('');
   const [confirmDeleteStep, setConfirmDeleteStep] = useState<1 | 2>(1);
 
-  // Student Profile Editing & Deletion states
+  // Student Profile Editing & Archiving states
   const [isEditingStudent, setIsEditingStudent] = useState(false);
-  const [studentToDelete, setStudentToDelete] = useState<{ id: string; name: string; ra: string } | null>(null);
+  const [studentToArchive, setStudentToArchive] = useState<{ id: string; name: string; ra: string; turma?: string } | null>(null);
+  const [archiveReasonInput, setArchiveReasonInput] = useState<string>('');
   const [showSuccessToast, setShowSuccessToast] = useState<string | null>(null);
   
   // Print & Document Management states
@@ -185,6 +314,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
   const [whatsAppTargetStudent, setWhatsAppTargetStudent] = useState<Student | null>(null);
   const [whatsAppTargetEvent, setWhatsAppTargetEvent] = useState<TimelineEvent | undefined>(undefined);
   const allowSedImport = canImportSedRoster(teacher);
+  const canManageStudents = isManagementProfile(teacher) || Boolean(teacher.independentSchool);
 
   // Active vs Archived / Transferred Students tab
   const [studentStatusTab, setStudentStatusTab] = useState<'active' | 'archived'>('active');
@@ -688,7 +818,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
   const [newStudent, setNewStudent] = useState({
     name: '',
     ra: '',
-    turma: getDynamicTurmas()[0] || '6ºA',
+    turma: getDynamicTurmas(teacher, students)[0] || '',
     birthDate: '',
     specialNeeds: '',
     aeeHasPei: false,
@@ -704,31 +834,34 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
     responsibleRelationship: 'Mãe'
   });
 
-  // Separate active vs archived/transferred students
-  const activeStudentsList = students.filter(s => s.status !== 'transferred_school' && s.status !== 'archived');
-  const archivedStudentsList = students.filter(s => s.status === 'transferred_school' || s.status === 'archived');
+  // Separate active vs archived/transferred/inactive SED students
+  const activeStudentsList = students.filter(isStudentActiveInTurma);
+  const archivedStudentsList = students.filter((s) => !isStudentActiveInTurma(s));
 
   // Filter list (ordered by call number when available, then alphabetically)
   const filteredStudents = students
     .filter(s => {
-      const isStudentArchived = s.status === 'transferred_school' || s.status === 'archived';
+      const isStudentArchived = !isStudentActiveInTurma(s);
       const matchesTab = studentStatusTab === 'archived' ? isStudentArchived : !isStudentArchived;
-      const matchesTurma = selectedTurma === 'Todas' || s.turma === selectedTurma;
+      const matchesTurma = selectedTurma === 'Todas' || areSameTurma(s.turma, selectedTurma);
       const matchesSearch = s.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
                             s.ra.toLowerCase().includes(searchQuery.toLowerCase());
       const matchesRisk = !onlyRiskFilter || calculateStudentDropoutRisk(s).level !== 'low';
       return matchesTab && matchesTurma && matchesSearch && matchesRisk;
     })
     .sort((a, b) => {
-      if (a.turma !== b.turma) return a.turma.localeCompare(b.turma, 'pt-BR');
+      if (!areSameTurma(a.turma, b.turma)) return compareTurmaNames(a.turma, b.turma);
       const ca = a.callNumber ?? 9999;
       const cb = b.callNumber ?? 9999;
       if (ca !== cb) return ca - cb;
       return a.name.localeCompare(b.name, 'pt-BR');
     });
 
-  // Get distinct classes (turmas)
-  const turmas = ['Todas', ...getDynamicTurmas()];
+  // Get distinct classes (turmas) excluding archived classes on active tab & deduplicated
+  const turmas = [
+    'Todas',
+    ...getDynamicTurmas(teacher, students, studentStatusTab === 'archived'),
+  ];
 
   // Handle adding new student
   const handleAddStudent = (e: React.FormEvent) => {
@@ -748,10 +881,11 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
     });
 
     const created: Student = {
-      id: String(students.length + 1),
+      id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       name: newStudent.name,
       ra: newStudent.ra,
-      turma: newStudent.turma,
+      turma: canonicalizeTurmaLabel(newStudent.turma || getDynamicTurmas(teacher, students)[0] || '6ºA'),
+      schoolName: canonicalizeSchoolName(teacher?.school?.name) || teacher?.school?.name,
       birthDate: newStudent.birthDate || '2014-01-01',
       photoUrl: '',
       responsibles: [
@@ -777,7 +911,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
     setNewStudent({
       name: '',
       ra: '',
-      turma: getDynamicTurmas()[0] || '6ºA',
+      turma: getDynamicTurmas(teacher)[0] || '',
       birthDate: '',
       specialNeeds: '',
       aeeHasPei: false,
@@ -903,11 +1037,75 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
   };
 
   const openNativePrintTab = (elementId: string, docTitle: string) => {
-    const ok = triggerInDomA4Print(elementId, docTitle);
-    if (!ok) {
-      window.print();
+    const sourceEl = document.getElementById(elementId);
+    if (!sourceEl) {
+      return triggerInDomA4Print(elementId, docTitle);
     }
-    return ok;
+
+    const clone = sourceEl.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('.no-print').forEach((el) => el.remove());
+
+    const headStylesHtml = Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))
+      .map((node) => node.outerHTML)
+      .join('\n');
+
+    const safeTitle = String(docTitle || 'Documento_Oficial')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+    const standaloneHtml = `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>${safeTitle}</title>
+  ${headStylesHtml}
+  <style>
+    @page { size: A4; margin: 12mm; }
+    body { background: #f1f5f9 !important; color: #0f172a !important; padding: 20px; margin: 0; }
+    .print-tab-toolbar {
+      max-width: 780px;
+      margin: 0 auto 14px;
+      background: #0f172a;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    .print-tab-toolbar button {
+      border: 0;
+      border-radius: 8px;
+      padding: 7px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .print-tab-sheet { max-width: 780px; margin: 0 auto; }
+    @media print {
+      body { background: #fff !important; padding: 0 !important; }
+      .print-tab-toolbar { display: none !important; }
+      .print-tab-sheet { max-width: 100% !important; margin: 0 !important; }
+      .print-tab-sheet > div { box-shadow: none !important; border: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="print-tab-toolbar">
+    <span style="font-size:13px;font-weight:700;">${safeTitle}</span>
+    <div style="display:flex;gap:8px;">
+      <button type="button" onclick="window.print()" style="background:#2563eb;color:#fff;">Imprimir / Salvar PDF</button>
+      <button type="button" onclick="window.close()" style="background:#334155;color:#f8fafc;">Fechar Aba</button>
+    </div>
+  </div>
+  <div class="print-tab-sheet">${clone.outerHTML}</div>
+</body>
+</html>`;
+
+    return openHtmlInNewTabAndPrint(standaloneHtml, docTitle, elementId);
   };
 
   const handlePrintDocument = () => {
@@ -1071,7 +1269,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
       ...selectedStudent,
       name: editStudentForm.name,
       ra: editStudentForm.ra,
-      turma: editStudentForm.turma,
+      turma: canonicalizeTurmaLabel(editStudentForm.turma),
       birthDate: editStudentForm.birthDate,
       specialNeeds: editStudentForm.specialNeeds.trim() || editStudentForm.aeeLearningProfile.trim() || undefined,
       aeeProfile: updatedAeeProfile,
@@ -1272,41 +1470,68 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
     );
   };
 
-  const handleDeleteStudent = (e: React.MouseEvent, studentId: string, studentName: string) => {
+  const handleArchiveStudent = (e: React.MouseEvent, studentId: string, studentName: string) => {
     e.stopPropagation();
     const st = students.find(s => s.id === studentId);
-    setStudentToDelete({
+    setArchiveReasonInput('');
+    setStudentToArchive({
       id: studentId,
       name: studentName,
-      ra: st?.ra || ''
+      ra: st?.ra || '',
+      turma: st?.turma
     });
   };
 
-  const confirmStudentDeletion = () => {
-    if (!studentToDelete) return;
+  const confirmStudentArchive = () => {
+    if (!studentToArchive) return;
 
-    const { id: studentId, name: studentName } = studentToDelete;
+    const { id: studentId, name: studentName } = studentToArchive;
+    const nowIso = new Date().toISOString();
+    const todayDate = nowIso.split('T')[0];
+    const reasonText =
+      archiveReasonInput.trim() ||
+      'Movido para Arquivo Permanente mantendo todo o histórico preservado.';
 
-    // Filter out student from master state
-    setStudents(prev => prev.filter(s => s.id !== studentId));
+    setStudents((prev) =>
+      prev.map((s) => {
+        if (s.id !== studentId) return s;
+        const transferEntry = {
+          id: `tr_arch_${Date.now()}_${studentId.slice(-6)}`,
+          date: todayDate,
+          type: 'transferencia_escola' as const,
+          fromTurma: s.turma,
+          justification: reasonText,
+          processedBy: teacher.name,
+          processedById: teacher.id,
+        };
+        return {
+          ...s,
+          status: 'archived',
+          archivedAt: nowIso,
+          archivedReason: reasonText,
+          sedSituation: !s.sedSituation || s.sedSituation === 'Ativo' ? 'Arquivado' : s.sedSituation,
+          updatedAt: nowIso,
+          transferHistory: [transferEntry, ...(s.transferHistory || [])].slice(0, 50),
+        };
+      })
+    );
 
-    // If currently viewing this student's prontuário, return to student list
     if (selectedStudent?.id === studentId) {
       setSelectedStudent(null);
     }
 
     recordAuditLog({
-      action: 'delete_student',
+      action: 'archive_student',
       userId: teacher.id,
       userName: teacher.name,
       userRole: teacher.role,
-      details: `Excluiu permanentemente o cadastro e prontuários do estudante ${studentName} (ID: ${studentId}).`,
+      details: `Arquivou o prontuário do estudante ${studentName} (ID: ${studentId}) preservando o histórico no Arquivo Permanente. Motivo: ${reasonText}`,
       schoolName: teacher.school.name
     });
 
-    // Close modal & set toast feedback
-    setStudentToDelete(null);
-    setShowSuccessToast(`Cadastro de "${studentName}" foi excluído com sucesso.`);
+    setStudentToArchive(null);
+    setArchiveReasonInput('');
+    setShowSuccessToast(`Prontuário de "${studentName}" movido para Arquivo Permanente com histórico preservado.`);
     setTimeout(() => setShowSuccessToast(null), 4000);
   };
 
@@ -1326,28 +1551,30 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
             </button>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setTransferModalStudent(selectedStudent)}
-                className={`font-medium text-xs md:text-sm px-3.5 py-2 rounded-lg flex items-center space-x-1.5 transition-colors cursor-pointer shadow-xs ${
-                  selectedStudent.status === 'transferred_school' || selectedStudent.status === 'archived'
-                    ? 'bg-amber-600 hover:bg-amber-700 text-white'
-                    : 'bg-indigo-600 hover:bg-indigo-700 text-white'
-                }`}
-                title="Remanejar turma ou transferir/arquivar na matriz escolar"
-              >
-                {selectedStudent.status === 'transferred_school' || selectedStudent.status === 'archived' ? (
-                  <>
-                    <RotateCcw className="w-4 h-4" />
-                    <span>Reativar Matrícula</span>
-                  </>
-                ) : (
-                  <>
-                    <ArrowRightLeft className="w-4 h-4" />
-                    <span>Movimentar / Transferir</span>
-                  </>
-                )}
-              </button>
+              {canManageStudents && (
+                <button
+                  type="button"
+                  onClick={() => setTransferModalStudent(selectedStudent)}
+                  className={`font-medium text-xs md:text-sm px-3.5 py-2 rounded-lg flex items-center space-x-1.5 transition-colors cursor-pointer shadow-xs ${
+                    !isStudentActiveInTurma(selectedStudent)
+                      ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                      : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                  }`}
+                  title="Remanejar turma ou transferir/arquivar na matriz escolar"
+                >
+                  {!isStudentActiveInTurma(selectedStudent) ? (
+                    <>
+                      <RotateCcw className="w-4 h-4" />
+                      <span>Reativar Matrícula</span>
+                    </>
+                  ) : (
+                    <>
+                      <ArrowRightLeft className="w-4 h-4" />
+                      <span>Movimentar / Transferir</span>
+                    </>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1372,18 +1599,22 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                 <span>Exportar SED</span>
               </button>
 
-              <button
-                onClick={() => onOpenFastObserve(selectedStudent)}
-                className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs md:text-sm px-4 py-2 rounded-lg flex items-center space-x-1.5 transition-colors cursor-pointer shadow-xs"
-                id="btn-fast-obs-inner"
-                title="Lançar registro diário ou ocorrência para este estudante"
-              >
-                <Plus className="w-4 h-4" />
-                <span>+ Lançar Registro</span>
-              </button>
+              {isStudentActiveInTurma(selectedStudent) && (
+                <button
+                  onClick={() => onOpenFastObserve(selectedStudent)}
+                  className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs md:text-sm px-4 py-2 rounded-lg flex items-center space-x-1.5 transition-colors cursor-pointer shadow-xs"
+                  id="btn-fast-obs-inner"
+                  title="Lançar registro diário ou ocorrência para este estudante"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>+ Lançar Registro</span>
+                </button>
+              )}
               <PrintReportButton
                 targetElementId="prontuario-container"
                 reportTitle={`Prontuário - ${selectedStudent.name}`}
+                student={selectedStudent}
+                teacher={teacher}
                 id="btn-print-prontuario"
                 className="bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-medium text-xs md:text-sm px-4 py-2 rounded-lg flex items-center space-x-1.5 transition-colors cursor-pointer"
                 showText={true}
@@ -1443,7 +1674,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                           onChange={(e) => setEditStudentForm({ ...editStudentForm, turma: e.target.value })}
                           className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-750 p-2 rounded-lg focus:outline-hidden text-slate-800 dark:text-slate-100 cursor-pointer"
                         >
-                          {getDynamicTurmas().map(t => (
+                          {getDynamicTurmas(teacher, students).map(t => (
                             <option key={t} value={t}>{t}</option>
                           ))}
                         </select>
@@ -1642,25 +1873,35 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
               /* Esquerda: Identidade e Contatos */
               <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-750 p-6 space-y-6 shadow-sm">
                 <div className="flex flex-col items-center text-center">
-                  {selectedStudent.photoUrl?.trim() ? (
-                    <img 
-                      src={selectedStudent.photoUrl} 
-                      alt={selectedStudent.name} 
-                      className="w-24 h-24 rounded-full object-cover border-4 border-slate-100 dark:border-slate-700" 
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : (
-                    <div className="w-24 h-24 rounded-full bg-blue-50 dark:bg-blue-950/60 border-4 border-slate-100 dark:border-slate-700 flex items-center justify-center text-xl font-bold text-blue-700 dark:text-blue-300">
-                      {selectedStudent.name
-                        .split(' ')
-                        .filter(Boolean)
-                        .slice(0, 2)
-                        .map((part) => part[0])
-                        .join('')
-                        .toUpperCase()}
-                    </div>
-                  )}
-                  <h2 className="text-xl font-bold text-slate-900 dark:text-white mt-4 tracking-tight">{selectedStudent.name}</h2>
+                  <StudentAvatar
+                    student={selectedStudent}
+                    size="xl"
+                    editable={Boolean(onUpdateStudentPhoto)}
+                    isSaving={savingStudentPhotoId === selectedStudent.id}
+                    onUpdatePhoto={
+                      onUpdateStudentPhoto
+                        ? (dataUrl) => onUpdateStudentPhoto(selectedStudent, dataUrl)
+                        : undefined
+                    }
+                    onRemovePhoto={
+                      onRemoveStudentPhoto
+                        ? () => onRemoveStudentPhoto(selectedStudent)
+                        : undefined
+                    }
+                  />
+                  {(() => {
+                    const neon = getStudentNeonStatus(selectedStudent);
+                    return (
+                      <span
+                        title={neon.description}
+                        className={`mt-3 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${neon.badgeClassName}`}
+                      >
+                        <span className={`w-2 h-2 rounded-full ${neon.dotClassName}`} />
+                        <span>{neon.label}</span>
+                      </span>
+                    );
+                  })()}
+                  <h2 className="text-xl font-bold text-slate-900 dark:text-white mt-3 tracking-tight">{selectedStudent.name}</h2>
                   <div className="flex flex-wrap items-center justify-center gap-1.5 mt-1">
                     {selectedStudent.callNumber !== undefined && (
                       <span className="bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-2.5 py-0.5 rounded-full font-mono tabular-nums text-xs font-bold">
@@ -1678,9 +1919,9 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                         SED: {selectedStudent.sedSituation}
                       </span>
                     )}
-                    {(selectedStudent.status === 'transferred_school' || selectedStudent.status === 'archived') && (
+                    {!isStudentActiveInTurma(selectedStudent) && (
                       <span className="bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 px-2.5 py-0.5 rounded-full text-xs font-bold border border-amber-300 dark:border-amber-800">
-                        {selectedStudent.status === 'transferred_school' ? 'Transferido de Escola' : 'Arquivado'}
+                        {selectedStudent.status === 'transferred_school' ? 'Transferido de Escola' : 'Arquivado · Fora da Turma'}
                       </span>
                     )}
                   </div>
@@ -1714,7 +1955,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                   })()}
 
                   {/* Detalhes de arquivamento institucional caso transferido */}
-                  {(selectedStudent.status === 'transferred_school' || selectedStudent.status === 'archived') && (
+                  {!isStudentActiveInTurma(selectedStudent) && (
                     <div className="w-full mt-3 p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl text-left text-xs space-y-1">
                       <div className="flex items-center space-x-1.5 font-bold text-amber-800 dark:text-amber-300">
                         <Archive className="w-3.5 h-3.5" />
@@ -1732,77 +1973,89 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                       )}
                       {selectedStudent.archivedAt && (
                         <p className="text-amber-700 dark:text-amber-400 text-[10px]">
-                          Transferido em {new Date(selectedStudent.archivedAt).toLocaleDateString('pt-BR')}
+                          Arquivado em {new Date(selectedStudent.archivedAt).toLocaleDateString('pt-BR')}
                         </p>
                       )}
                     </div>
                   )}
 
-                  {/* Action buttons: Movimentar, Editar & Excluir */}
-                  <div className="flex flex-col gap-2 w-full mt-3.5">
-                    <button
-                      type="button"
-                      onClick={() => setTransferModalStudent(selectedStudent)}
-                      className={`w-full text-xs font-bold py-2 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer border ${
-                        selectedStudent.status === 'transferred_school' || selectedStudent.status === 'archived'
-                          ? 'bg-amber-500 hover:bg-amber-600 text-white border-amber-600 shadow-xs'
-                          : 'bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
-                      }`}
-                    >
-                      {selectedStudent.status === 'transferred_school' || selectedStudent.status === 'archived' ? (
-                        <>
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>Reativar Matrícula do Aluno</span>
-                        </>
-                      ) : (
-                        <>
-                          <ArrowRightLeft className="w-3.5 h-3.5" />
-                          <span>Remanejar Turma / Transferir</span>
-                        </>
-                      )}
-                    </button>
+                  {/* Action buttons: Movimentar, Editar & Excluir (exclusivo da Gestão / Matriz) */}
+                  {canManageStudents && (
+                    <div className="flex flex-col gap-2 w-full mt-3.5">
+                      <button
+                        type="button"
+                        onClick={() => setTransferModalStudent(selectedStudent)}
+                        className={`w-full text-xs font-bold py-2 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer border ${
+                          !isStudentActiveInTurma(selectedStudent)
+                            ? 'bg-amber-500 hover:bg-amber-600 text-white border-amber-600 shadow-xs'
+                            : 'bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                        }`}
+                      >
+                        {!isStudentActiveInTurma(selectedStudent) ? (
+                          <>
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Reativar Matrícula do Aluno</span>
+                          </>
+                        ) : (
+                          <>
+                            <ArrowRightLeft className="w-3.5 h-3.5" />
+                            <span>Remanejar Turma / Transferir</span>
+                          </>
+                        )}
+                      </button>
 
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditStudentForm({
-                            name: selectedStudent.name,
-                            ra: selectedStudent.ra,
-                            turma: selectedStudent.turma,
-                            birthDate: selectedStudent.birthDate,
-                            specialNeeds: selectedStudent.specialNeeds || '',
-                            aeeHasPei: Boolean(selectedStudent.aeeProfile?.hasPei),
-                            aeeLearningProfile: selectedStudent.aeeProfile?.learningProfile || selectedStudent.specialNeeds || '',
-                            aeeAdaptations: selectedStudent.aeeProfile?.adaptations || '',
-                            aeeAllergies: selectedStudent.aeeProfile?.allergies || '',
-                            aeeMedications: selectedStudent.aeeProfile?.medications || '',
-                            aeeEmergencyContact: selectedStudent.aeeProfile?.emergencyContact || '',
-                            generalObservations: selectedStudent.generalObservations || '',
-                            administrativeNotes: selectedStudent.administrativeNotes || '',
-                            responsibleName: selectedStudent.responsibles[0]?.name || '',
-                            responsiblePhone: selectedStudent.responsibles[0]?.phone || '',
-                            responsibleEmail: selectedStudent.responsibles[0]?.email || '',
-                            responsibleRelationship: selectedStudent.responsibles[0]?.relationship || 'Mãe'
-                          });
-                          setIsEditingStudent(true);
-                        }}
-                        className="flex-1 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold py-2 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer border border-slate-200 dark:border-slate-750"
-                      >
-                        <Edit className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                        <span>Editar</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setStudentToDelete({ id: selectedStudent.id, name: selectedStudent.name, ra: selectedStudent.ra })}
-                        className="bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-700 dark:text-rose-400 text-xs font-bold py-2 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer border border-rose-200 dark:border-rose-900/50"
-                        title="Excluir cadastro permanentemente"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Excluir</span>
-                      </button>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditStudentForm({
+                              name: selectedStudent.name,
+                              ra: selectedStudent.ra,
+                              turma: selectedStudent.turma,
+                              birthDate: selectedStudent.birthDate,
+                              specialNeeds: selectedStudent.specialNeeds || '',
+                              aeeHasPei: Boolean(selectedStudent.aeeProfile?.hasPei),
+                              aeeLearningProfile: selectedStudent.aeeProfile?.learningProfile || selectedStudent.specialNeeds || '',
+                              aeeAdaptations: selectedStudent.aeeProfile?.adaptations || '',
+                              aeeAllergies: selectedStudent.aeeProfile?.allergies || '',
+                              aeeMedications: selectedStudent.aeeProfile?.medications || '',
+                              aeeEmergencyContact: selectedStudent.aeeProfile?.emergencyContact || '',
+                              generalObservations: selectedStudent.generalObservations || '',
+                              administrativeNotes: selectedStudent.administrativeNotes || '',
+                              responsibleName: selectedStudent.responsibles[0]?.name || '',
+                              responsiblePhone: selectedStudent.responsibles[0]?.phone || '',
+                              responsibleEmail: selectedStudent.responsibles[0]?.email || '',
+                              responsibleRelationship: selectedStudent.responsibles[0]?.relationship || 'Mãe'
+                            });
+                            setIsEditingStudent(true);
+                          }}
+                          className="flex-1 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold py-2 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer border border-slate-200 dark:border-slate-750"
+                        >
+                          <Edit className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                          <span>Editar</span>
+                        </button>
+                        {isStudentActiveInTurma(selectedStudent) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setArchiveReasonInput('');
+                              setStudentToArchive({
+                                id: selectedStudent.id,
+                                name: selectedStudent.name,
+                                ra: selectedStudent.ra,
+                                turma: selectedStudent.turma
+                              });
+                            }}
+                            className="bg-amber-50 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-xs font-bold py-2 px-3 rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer border border-amber-200 dark:border-amber-900/50"
+                            title="Mover prontuário para Arquivo Permanente mantendo o histórico"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                            <span>Arquivar</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
 
                 {/* Status Plataformas Digitais (Seduc) - Simples e Direto */}
@@ -2204,17 +2457,6 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                     }`}
                   >
                     Linha do Tempo ({selectedStudent.timeline.filter((e) => !e.deleted).length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveDetailTab('engagement')}
-                    className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 whitespace-nowrap transition-colors cursor-pointer ${
-                      activeDetailTab === 'engagement'
-                        ? 'bg-blue-600 text-white shadow-xs'
-                        : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:text-slate-900'
-                    }`}
-                  >
-                    Engajamento Seduc
                   </button>
                   <button
                     type="button"
@@ -3063,22 +3305,29 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                 </button>
 
                 <div className="flex flex-wrap gap-1 bg-slate-50 dark:bg-slate-900 p-1 rounded-lg border border-slate-200 dark:border-slate-800">
-                  {turmas.map(turma => (
-                    <button
-                      key={turma}
-                      onClick={() => setSelectedTurma(turma)}
-                      className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
-                        selectedTurma === turma 
-                          ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs' 
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                      }`}
-                    >
-                      {turma}
-                    </button>
-                  ))}
+                  {turmas.map(turma => {
+                    const isChipSelected =
+                      turma === 'Todas'
+                        ? selectedTurma === 'Todas'
+                        : selectedTurma === turma || areSameTurma(selectedTurma, turma);
+                    return (
+                      <button
+                        key={turma}
+                        onClick={() => setSelectedTurma(turma)}
+                        className={`px-3 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors ${
+                          isChipSelected
+                            ? 'bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {turma}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>
+            <StudentNeonLegend className="pt-2 border-t border-slate-100 dark:border-slate-700/70" />
           </div>
 
           {/* Add Student Form */}
@@ -3117,7 +3366,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                     onChange={(e) => setNewStudent({...newStudent, turma: e.target.value})}
                     className="w-full bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 text-xs focus:outline-hidden"
                   >
-                    {getDynamicTurmas().map(t => (
+                    {getDynamicTurmas(teacher, students).map(t => (
                       <option key={t} value={t}>{t}</option>
                     ))}
                   </select>
@@ -3311,24 +3560,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                 >
                   <div className="flex items-start justify-between">
                     <div className="flex items-center space-x-3 min-w-0">
-                      {student.photoUrl?.trim() ? (
-                        <img 
-                          src={student.photoUrl} 
-                          alt={student.name} 
-                          className="w-12 h-12 rounded-full object-cover border border-slate-100 dark:border-slate-700 shrink-0"
-                          referrerPolicy="no-referrer"
-                        />
-                      ) : (
-                        <div className="w-12 h-12 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center text-xs font-bold text-blue-700 dark:text-blue-300 shrink-0">
-                          {student.name
-                            .split(' ')
-                            .filter(Boolean)
-                            .slice(0, 2)
-                            .map((part) => part[0])
-                            .join('')
-                            .toUpperCase()}
-                        </div>
-                      )}
+                      <StudentAvatar student={student} size="lg" />
                       <div className="min-w-0">
                         <h3 className="text-sm font-bold text-slate-800 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors truncate">
                           {student.name}
@@ -3343,13 +3575,15 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                       <span className="bg-blue-50 dark:bg-blue-950/45 text-blue-700 dark:text-blue-400 text-[10px] font-bold px-2.5 py-0.5 rounded-full">
                         {student.turma}
                       </span>
-                      <button
-                        onClick={(e) => handleDeleteStudent(e, student.id, student.name)}
-                        className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700/60 transition-all cursor-pointer"
-                        title="Excluir Aluno"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {canManageStudents && isStudentActiveInTurma(student) && (
+                        <button
+                          onClick={(e) => handleArchiveStudent(e, student.id, student.name)}
+                          className="p-1.5 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/40 transition-all cursor-pointer"
+                          title="Arquivar Prontuário (Preservar Histórico)"
+                        >
+                          <Archive className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -3372,17 +3606,21 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                       );
                     })()}
 
-                    {student.sedSituation && student.sedSituation.toLowerCase().includes('comparecimento') && (
+                    {student.sedSituation && student.sedSituation !== 'Ativo' && (
                       <span className="text-[10px] px-2 py-0.5 bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 rounded-lg font-bold border border-amber-300 dark:border-amber-800 flex items-center space-x-1">
                         <AlertTriangle className="w-3 h-3 text-amber-600" />
-                        <span>SED: Não Comparecimento</span>
+                        <span>SED: {student.sedSituation}</span>
                       </span>
                     )}
 
-                    {(student.status === 'transferred_school' || student.status === 'archived') && (
+                    {!isStudentActiveInTurma(student) && (
                       <span className="text-[10px] px-2 py-0.5 bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 rounded-full font-bold border border-amber-300 dark:border-amber-800 flex items-center space-x-1">
                         <Building2 className="w-3 h-3 text-amber-600" />
-                        <span>Transferido: {student.destinationSchool || 'Outra Escola'}</span>
+                        <span>
+                          {student.status === 'transferred_school'
+                            ? `Transferido: ${student.destinationSchool || student.sedSituation || 'Outra Escola'}`
+                            : 'Arquivado · Fora da Turma'}
+                        </span>
                       </span>
                     )}
 
@@ -3430,28 +3668,30 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                     </span>
                     
                     <div className="flex items-center space-x-1.5" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        onClick={() => setTransferModalStudent(student)}
-                        className={`text-[11px] font-bold px-2 py-1 rounded-lg flex items-center space-x-1 transition-colors cursor-pointer border ${
-                          student.status === 'transferred_school' || student.status === 'archived'
-                            ? 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-                            : 'bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
-                        }`}
-                        title={student.status === 'transferred_school' || student.status === 'archived' ? 'Reativar matrícula do estudante' : 'Remanejar turma ou transferir'}
-                      >
-                        {student.status === 'transferred_school' || student.status === 'archived' ? (
-                          <>
-                            <RotateCcw className="w-3 h-3" />
-                            <span>Reativar</span>
-                          </>
-                        ) : (
-                          <>
-                            <ArrowRightLeft className="w-3 h-3" />
-                            <span>Mover</span>
-                          </>
-                        )}
-                      </button>
+                      {canManageStudents && (
+                        <button
+                          type="button"
+                          onClick={() => setTransferModalStudent(student)}
+                          className={`text-[11px] font-bold px-2 py-1 rounded-lg flex items-center space-x-1 transition-colors cursor-pointer border ${
+                            !isStudentActiveInTurma(student)
+                              ? 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                              : 'bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                          }`}
+                          title={!isStudentActiveInTurma(student) ? 'Reativar matrícula do estudante' : 'Remanejar turma ou transferir'}
+                        >
+                          {!isStudentActiveInTurma(student) ? (
+                            <>
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Reativar</span>
+                            </>
+                          ) : (
+                            <>
+                              <ArrowRightLeft className="w-3 h-3" />
+                              <span>Mover</span>
+                            </>
+                          )}
+                        </button>
+                      )}
 
                       <button
                         type="button"
@@ -3465,14 +3705,16 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                         <MessageSquare className="w-3.5 h-3.5" />
                       </button>
 
-                      <button
-                        onClick={() => onOpenFastObserve(student)}
-                        className="bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/40 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[11px] font-bold px-2.5 py-1 rounded-lg flex items-center space-x-1 transition-colors cursor-pointer"
-                        title="Fazer lançamento rápido para este aluno"
-                      >
-                        <Plus className="w-3 h-3" />
-                        <span>Lançar</span>
-                      </button>
+                      {isStudentActiveInTurma(student) && (
+                        <button
+                          onClick={() => onOpenFastObserve(student)}
+                          className="bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/40 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[11px] font-bold px-2.5 py-1 rounded-lg flex items-center space-x-1 transition-colors cursor-pointer"
+                          title="Fazer lançamento rápido para este aluno"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Lançar</span>
+                        </button>
+                      )}
 
                       <button
                         onClick={() => setSelectedStudent(student)}
@@ -3637,7 +3879,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                 {/* Government Header */}
                 <div className="text-center border-b-2 border-slate-800 pb-4 space-y-1">
                   <span className="text-[10px] uppercase font-bold tracking-widest block text-slate-500">Estado de São Paulo</span>
-                  <h1 className="text-sm font-extrabold uppercase tracking-wider text-slate-900">Secretaria de State da Educação - SEDUC-SP</h1>
+                  <h1 className="text-sm font-extrabold uppercase tracking-wider text-slate-900">Secretaria de Estado da Educação - SEDUC-SP</h1>
                   <h2 className="text-xs font-bold text-slate-800 uppercase">{teacher.school.name}</h2>
                   <p className="text-[9px] text-slate-500 uppercase font-bold font-mono">CIE: '24.901-2' • SGP - Sistema de Gestão Pedagógica</p>
                 </div>
@@ -3740,42 +3982,61 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
         </div>
       )}
 
-      {/* DELETE STUDENT CONFIRMATION MODAL */}
-      {studentToDelete && (
+      {/* ARCHIVE STUDENT CONFIRMATION MODAL */}
+      {studentToArchive && (
         <div className="fixed inset-0 bg-slate-900/60 dark:bg-slate-950/80 backdrop-blur-xs flex items-center justify-center z-50 p-4 animate-fade-in no-print">
           <div className="bg-white dark:bg-slate-800 rounded-2xl max-w-md w-full p-6 space-y-5 border border-slate-200 dark:border-slate-700 shadow-xl">
-            <div className="flex items-start space-x-3.5 text-rose-600 dark:text-rose-400">
-              <div className="p-3 bg-rose-100 dark:bg-rose-950/50 rounded-xl shrink-0">
-                <Trash2 className="w-6 h-6" />
+            <div className="flex items-start space-x-3.5 text-amber-700 dark:text-amber-400">
+              <div className="p-3 bg-amber-100 dark:bg-amber-950/50 rounded-xl shrink-0">
+                <Archive className="w-6 h-6" />
               </div>
               <div className="space-y-1">
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">Excluir Cadastro do Estudante</h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Esta ação é permanente. Todos os prontuários, notas e registros históricos associados serão removidos.</p>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">Arquivar Prontuário do Estudante</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  O estudante sairá da lista ativa e será movido para <strong>Arquivo Permanente / Transferidos</strong> em todos os dispositivos, preservando todo o histórico, AEE e registros para consultas futuras ou reativação.
+                </p>
               </div>
             </div>
 
             <div className="p-3.5 bg-slate-50 dark:bg-slate-900/70 rounded-xl border border-slate-200 dark:border-slate-750 text-xs space-y-1">
-              <p className="font-bold text-slate-800 dark:text-slate-200">{studentToDelete.name}</p>
-              {studentToDelete.ra && (
-                <p className="text-slate-500 dark:text-slate-400 font-mono text-[11px]">R.A.: {studentToDelete.ra}</p>
-              )}
+              <p className="font-bold text-slate-800 dark:text-slate-200">{studentToArchive.name}</p>
+              <p className="text-slate-500 dark:text-slate-400 font-mono text-[11px] tabular-nums">
+                {studentToArchive.turma ? `${studentToArchive.turma} • ` : ''}
+                {studentToArchive.ra ? `R.A.: ${studentToArchive.ra}` : ''}
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block">
+                Motivo do Arquivamento (opcional)
+              </label>
+              <textarea
+                rows={2}
+                value={archiveReasonInput}
+                onChange={(e) => setArchiveReasonInput(e.target.value)}
+                placeholder="Ex: Transferência escolar, remanejamento ou conclusão de etapa..."
+                className="w-full bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs focus:outline-hidden focus:border-amber-500 resize-none"
+              />
             </div>
 
             <div className="flex items-center justify-end space-x-3 pt-2">
               <button
                 type="button"
-                onClick={() => setStudentToDelete(null)}
+                onClick={() => {
+                  setStudentToArchive(null);
+                  setArchiveReasonInput('');
+                }}
                 className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="button"
-                onClick={confirmStudentDeletion}
-                className="px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white transition-colors cursor-pointer shadow-sm flex items-center space-x-1.5"
+                onClick={confirmStudentArchive}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white transition-colors cursor-pointer shadow-sm flex items-center space-x-1.5"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Confirmar Exclusão</span>
+                <Archive className="w-3.5 h-3.5" />
+                <span>Confirmar Arquivamento</span>
               </button>
             </div>
           </div>
@@ -3935,16 +4196,29 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
                   {(directEventType === 'registro_diario'
                     ? ["Participou ativamente da aula.", "Entregou as tarefas propostas.", "Necessita de apoio pedagógico na atividade.", "Compareceu sem material escolar."]
                     : ["Conversas paralelas excessivas.", "Uso indevido de celular.", "Faltas seguidas — acionar Busca Ativa.", "Conflito com colega — realizada mediação."]
-                  ).map((chip, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => setDirectText(prev => prev ? `${prev} ${chip}` : chip)}
-                      className="text-[11px] bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 text-slate-600 dark:text-slate-300 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 cursor-pointer"
-                    >
-                      + {chip}
-                    </button>
-                  ))}
+                  ).map((chip, idx) => {
+                    const isSelected = directText.includes(chip);
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => {
+                          setDirectText(prev => {
+                            if (!prev) return chip;
+                            if (prev.includes(chip)) return prev; // nao duplica se ja contiver
+                            return `${prev} ${chip}`;
+                          });
+                        }}
+                        className={`text-[11px] font-bold px-2.5 py-1 rounded-md border transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-600 text-white border-blue-600 ring-1 ring-blue-400'
+                            : 'bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {isSelected ? '✓ ' : '+ '}{chip}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {/* Quick Tags Selector */}
@@ -4054,7 +4328,7 @@ export default function AlunosView({ students, setStudents, selectedStudent, set
             setTimeout(() => setShowSuccessToast(null), 4000);
           }}
           teacher={teacher}
-          availableTurmas={getDynamicTurmas()}
+          availableTurmas={getDynamicTurmas(teacher, students, false)}
         />
       )}
 

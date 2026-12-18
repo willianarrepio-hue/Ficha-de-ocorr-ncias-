@@ -115,11 +115,11 @@ export default function Sidebar({
             {pedagogicalItems.map(renderItemButton)}
           </div>
 
-          {isAdmin && managementItems.length > 0 && (
+          {managementItems.length > 0 && (
             <div className="space-y-1 pt-2 border-t border-slate-100 dark:border-slate-800/70">
               {!collapsed && (
                 <p className="px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                  Gestão & Rede
+                  {isAdmin ? 'Gestão & Rede' : 'Minha Escola'}
                 </p>
               )}
               {managementItems.map(renderItemButton)}

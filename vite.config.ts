@@ -8,22 +8,30 @@ export default defineConfig(() => {
   const rawBase = (process.env.VITE_BASE_PATH || '/').trim();
   const basePath =
     rawBase === '/' ? '/' : `/${rawBase.replace(/^\/+|\/+$/g, '')}/`;
-  const escapedBaseForRegex = basePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const appBuildId = new Date().toISOString();
 
   return {
     base: basePath,
+    define: {
+      __APP_BUILD_ID__: JSON.stringify(appBuildId),
+    },
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'edugestor-version-manifest',
+        generateBundle() {
+          this.emitFile({
+            type: 'asset',
+            fileName: 'version.json',
+            source: JSON.stringify({ buildId: appBuildId }),
+          });
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: [
-          'icon.svg',
-          'apple-touch-icon.png',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-        ],
+        injectRegister: false,
+        includeAssets: [],
         manifest: {
           id: basePath,
           name: 'EduGestor IA - Prontuários e Gestão Pedagógica',
@@ -63,14 +71,32 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,svg,png,ico,txt,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,svg,png,ico,txt,woff,woff2}'],
+          globIgnores: ['**/node_modules/**/*', 'assets/aistudio/**/*', '**/version.json', '**/registerSW.js'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          navigateFallback: 'index.html',
-          navigateFallbackDenylist: [
-            /^\/api\//,
-            new RegExp(`^${escapedBaseForRegex}api/`),
-          ],
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
+          navigateFallback: undefined,
           runtimeCaching: [
+            {
+              urlPattern: ({ request, url }) =>
+                request.mode === 'navigate' &&
+                !url.pathname.includes('/api/') &&
+                !url.pathname.includes('/__/'),
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'edugestor-html-navigation',
+                networkTimeoutSeconds: 4,
+                expiration: {
+                  maxEntries: 5,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -102,11 +128,24 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
     ],
+    build: {
+      chunkSizeWarningLimit: 1200,
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            'vendor-react': ['react', 'react-dom'],
+            'vendor-firebase': ['firebase/app', 'firebase/auth', 'firebase/firestore'],
+            'vendor-charts': ['recharts'],
+            'vendor-office': ['xlsx', 'docx'],
+            'vendor-ui': ['lucide-react', 'motion'],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

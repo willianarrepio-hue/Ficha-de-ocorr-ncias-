@@ -1,23 +1,59 @@
 import { Teacher, Student, CategoryPhrase } from './types';
 
+const getTeacherUpdatedMs = (t: Teacher): number => {
+  const raw = (t as Teacher & { updatedAt?: string }).updatedAt;
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const scoreTeacherRecord = (t: Teacher): number => {
+  let score = 0;
+  const emailLower = (t.email || '').toLowerCase().trim();
+  if (emailLower === 'willian.arrepio@gmail.com' && t.id === 'dev_willian') score += 1000;
+  if (t.status === 'approved') score += 100;
+  else if (t.status === 'pending') score += 40;
+  if (t.authUid) score += 50;
+  if (t.role === 'super-admin') score += 25;
+  if (getTeacherUpdatedMs(t) > 0) score += 5;
+  return score;
+};
+
+const isBetterTeacherRecord = (candidate: Teacher, current: Teacher): boolean => {
+  const candidateScore = scoreTeacherRecord(candidate);
+  const currentScore = scoreTeacherRecord(current);
+  if (candidateScore !== currentScore) {
+    return candidateScore > currentScore;
+  }
+  const candidateUpdated = getTeacherUpdatedMs(candidate);
+  const currentUpdated = getTeacherUpdatedMs(current);
+  if (candidateUpdated !== currentUpdated) {
+    return candidateUpdated > currentUpdated;
+  }
+  const candidateTurmas = Array.isArray(candidate.turmas) ? candidate.turmas.length : 0;
+  const currentTurmas = Array.isArray(current.turmas) ? current.turmas.length : 0;
+  return candidateTurmas > currentTurmas;
+};
+
 export const deduplicateTeachers = (teachers: Teacher[]): Teacher[] => {
   if (!Array.isArray(teachers)) return [];
-  const seenIds = new Set<string>();
-  const seenEmails = new Set<string>();
-  const result: Teacher[] = [];
+  const byKey = new Map<string, Teacher>();
+  const keyOrder: string[] = [];
 
   for (const t of teachers) {
     if (!t || !t.id) continue;
     const emailKey = t.email ? t.email.toLowerCase().trim() : '';
-    if (seenIds.has(t.id) || (emailKey && seenEmails.has(emailKey))) {
-      continue;
+    const dedupKey = emailKey ? `email:${emailKey}` : t.authUid ? `uid:${t.authUid}` : `id:${t.id}`;
+    const existing = byKey.get(dedupKey);
+    if (!existing) {
+      byKey.set(dedupKey, t);
+      keyOrder.push(dedupKey);
+    } else if (isBetterTeacherRecord(t, existing)) {
+      byKey.set(dedupKey, t);
     }
-    seenIds.add(t.id);
-    if (emailKey) seenEmails.add(emailKey);
-    result.push(t);
   }
 
-  return result;
+  return keyOrder.map((k) => byKey.get(k)!).filter(Boolean);
 };
 
 export const mockTeacher: Teacher = {

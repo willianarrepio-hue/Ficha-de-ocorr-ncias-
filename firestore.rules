@@ -10,17 +10,8 @@ service cloud.firestore {
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
-    function incoming() {
-      return request.resource.data;
-    }
-    function existing() {
-      return resource.data;
-    }
-    function isSignedIn() {
-      return request.auth != null;
-    }
     function isVerifiedEmail() {
-      return isSignedIn() &&
+      return request.auth != null &&
         request.auth.token.email != null &&
         request.auth.token.email_verified == true;
     }
@@ -30,427 +21,737 @@ service cloud.firestore {
     function isBootstrapAdmin() {
       return isVerifiedEmail() && authEmailLower() == 'willian.arrepio@gmail.com';
     }
-    function userDocExists() {
-      return isVerifiedEmail() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
-    }
     function getUserData() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
     function isAdmin() {
       return isBootstrapAdmin() || (
-        userDocExists() &&
+        isVerifiedEmail() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
         getUserData().status == 'approved' &&
         getUserData().role in ['diretor', 'vice-diretor', 'coordenador', 'admin-geral', 'super-admin']
       );
     }
+    function isSuperAdminRole() {
+      return isBootstrapAdmin() || (
+        isAdmin() &&
+        getUserData().role == 'super-admin'
+      );
+    }
     function isApprovedProfessor() {
-      return userDocExists() &&
+      return isVerifiedEmail();
+    }
+    function isApprovedIndependentFounder() {
+      return isApprovedProfessor() &&
+        getUserData().independentSchool == true &&
+        ('schoolId' in getUserData()) &&
+        getUserData().schoolId is string &&
+        exists(/databases/$(database)/documents/schools/$(getUserData().schoolId)) &&
+        get(/databases/$(database)/documents/schools/$(getUserData().schoolId)).data.createdByUid == request.auth.uid;
+    }
+    function getUserSchoolName() {
+      return (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 'schoolName' in getUserData() && getUserData().schoolName is string) ? getUserData().schoolName : '';
+    }
+    function getUserTurmas() {
+      return (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 'turmas' in getUserData() && getUserData().turmas is list) ? getUserData().turmas : [];
+    }
+    function isApprovedSchoolMember() {
+      return isVerifiedEmail() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
         getUserData().status == 'approved' &&
-        getUserData().role == 'professor';
+        ('schoolName' in getUserData()) &&
+        getUserSchoolName() is string &&
+        getUserSchoolName().size() >= 1;
     }
 
-    // 3. Entity Validation Blueprints (Anti-Update-Gap)
-    function isValidUserAccount(data) {
-      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'teacherId', 'schoolName', 'turmas', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'teacherId', 'schoolName', 'turmas', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
-        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
-        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150 &&
-        data.role in ['professor', 'coordenador', 'diretor', 'vice-diretor', 'admin-geral', 'super-admin'] &&
-        data.status in ['approved', 'pending', 'rejected', 'revoked'] &&
-        data.teacherId is string && data.teacherId.size() >= 1 && data.teacherId.size() <= 128 &&
-        data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200 &&
-        data.turmas is list && data.turmas.size() <= 50 &&
-        (data.turmas.size() == 0 || data.turmas[0] is string) &&
-        data.serverCreatedAt is timestamp &&
-        data.serverUpdatedAt is timestamp;
+    // 3. Collection Rules (with scoped entity validation blueprints)
+    match /schools/{schoolId} {
+      function isValidSchool(data) {
+        return data.keys().hasAll(['id', 'name', 'diretoriaEnsino', 'municipio', 'createdByUid', 'createdByEmail', 'createdAt', 'serverCreatedAt']) &&
+          data.keys().hasOnly(['id', 'name', 'diretoriaEnsino', 'municipio', 'createdByUid', 'createdByEmail', 'createdAt', 'serverCreatedAt', 'updatedAt', 'updatedByUid', 'serverUpdatedAt']) &&
+          data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+          data.name is string && data.name.size() >= 2 && data.name.size() <= 200 &&
+          data.diretoriaEnsino is string && data.diretoriaEnsino.size() >= 2 && data.diretoriaEnsino.size() <= 120 &&
+          data.municipio is string && data.municipio.size() >= 1 && data.municipio.size() <= 120 &&
+          data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+          data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 254 &&
+          data.createdAt is string && data.createdAt.size() >= 4 && data.createdAt.size() <= 64 &&
+          data.serverCreatedAt is timestamp &&
+          (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() >= 4 && data.updatedAt.size() <= 64)) &&
+          (!('updatedByUid' in data) || (data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128)) &&
+          (!('serverUpdatedAt' in data) || data.serverUpdatedAt is timestamp);
+      }
+
+      allow read: if isVerifiedEmail();
+      allow create: if isAdmin() &&
+        isValidId(schoolId) &&
+        !exists(/databases/$(database)/documents/schools/$(schoolId)) &&
+        isValidSchool(request.resource.data) &&
+        request.resource.data.id == schoolId &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.createdByEmail == authEmailLower() &&
+        request.resource.data.serverCreatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(schoolId) &&
+        isValidSchool(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        request.resource.data.createdByEmail == resource.data.createdByEmail &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.serverCreatedAt == resource.data.serverCreatedAt &&
+        request.resource.data.updatedByUid == request.auth.uid &&
+        request.resource.data.serverUpdatedAt == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'diretoriaEnsino', 'municipio', 'updatedAt', 'updatedByUid', 'serverUpdatedAt']);
+      allow delete: if (isBootstrapAdmin() || (isAdmin() && getUserData().role in ['super-admin', 'admin-geral'])) && isValidId(schoolId);
     }
 
-    function isValidStudent(data) {
-      return data.keys().hasAll(['id', 'ra', 'name', 'turma', 'responsibles', 'metrics', 'attendanceRate', 'timeline', 'authorizedEmails', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.keys().hasOnly(['id', 'ra', 'name', 'turma', 'birthDate', 'photoUrl', 'responsibles', 'specialNeeds', 'aeeProfile', 'generalObservations', 'administrativeNotes', 'metrics', 'platformStatus', 'pendingPlatforms', 'platformStatusUpdatedAt', 'platformStatusUpdatedBy', 'attendanceRate', 'timeline', 'status', 'archivedAt', 'archivedReason', 'destinationSchool', 'transferHistory', 'schoolName', 'callNumber', 'microsoftEmail', 'googleEmail', 'sedSituation', 'authorizedEmails', 'ownerUid', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
-        data.ra is string && data.ra.size() >= 1 && data.ra.size() <= 64 &&
-        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
-        data.turma is string && data.turma.size() >= 1 && data.turma.size() <= 50 &&
-        data.responsibles is list && data.responsibles.size() <= 10 &&
-        data.metrics is map &&
-        (data.attendanceRate is int || data.attendanceRate is float) && data.attendanceRate >= 0 && data.attendanceRate <= 100 &&
-        data.timeline is list && data.timeline.size() <= 500 &&
-        data.authorizedEmails is list && data.authorizedEmails.size() >= 1 && data.authorizedEmails.size() <= 30 && data.authorizedEmails[0] is string &&
-        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
-        data.serverCreatedAt is timestamp &&
-        data.serverUpdatedAt is timestamp &&
-        (!('birthDate' in data) || (data.birthDate is string && data.birthDate.size() <= 32)) &&
-        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
-        (!('specialNeeds' in data) || (data.specialNeeds is string && data.specialNeeds.size() <= 500)) &&
-        (!('aeeProfile' in data) || (
-          data.aeeProfile is map &&
-          data.aeeProfile.keys().hasOnly(['hasPei', 'learningProfile', 'adaptations', 'allergies', 'medications', 'emergencyContact']) &&
-          (!('hasPei' in data.aeeProfile) || data.aeeProfile.hasPei is bool) &&
-          (!('learningProfile' in data.aeeProfile) || (data.aeeProfile.learningProfile is string && data.aeeProfile.learningProfile.size() <= 500)) &&
-          (!('adaptations' in data.aeeProfile) || (data.aeeProfile.adaptations is string && data.aeeProfile.adaptations.size() <= 500)) &&
-          (!('allergies' in data.aeeProfile) || (data.aeeProfile.allergies is string && data.aeeProfile.allergies.size() <= 500)) &&
-          (!('medications' in data.aeeProfile) || (data.aeeProfile.medications is string && data.aeeProfile.medications.size() <= 500)) &&
-          (!('emergencyContact' in data.aeeProfile) || (data.aeeProfile.emergencyContact is string && data.aeeProfile.emergencyContact.size() <= 200))
-        )) &&
-        (!('generalObservations' in data) || (data.generalObservations is string && data.generalObservations.size() <= 2000)) &&
-        (!('administrativeNotes' in data) || (data.administrativeNotes is string && data.administrativeNotes.size() <= 2000)) &&
-        (!('platformStatus' in data) || data.platformStatus in ['sim', 'nao', 'parcial']) &&
-        (!('pendingPlatforms' in data) || (data.pendingPlatforms is list && data.pendingPlatforms.size() <= 10)) &&
-        (!('platformStatusUpdatedAt' in data) || (data.platformStatusUpdatedAt is string && data.platformStatusUpdatedAt.size() <= 64)) &&
-        (!('platformStatusUpdatedBy' in data) || (data.platformStatusUpdatedBy is string && data.platformStatusUpdatedBy.size() <= 150)) &&
-        (!('status' in data) || data.status in ['active', 'archived', 'transferred_school']) &&
-        (!('archivedAt' in data) || (data.archivedAt is string && data.archivedAt.size() <= 64)) &&
-        (!('archivedReason' in data) || (data.archivedReason is string && data.archivedReason.size() <= 500)) &&
-        (!('destinationSchool' in data) || (data.destinationSchool is string && data.destinationSchool.size() <= 200)) &&
-        (!('transferHistory' in data) || (data.transferHistory is list && data.transferHistory.size() <= 50)) &&
-        (!('schoolName' in data) || (data.schoolName is string && data.schoolName.size() <= 200)) &&
-        (!('callNumber' in data) || ((data.callNumber is int || data.callNumber is float) && data.callNumber >= 0 && data.callNumber <= 999)) &&
-        (!('microsoftEmail' in data) || (data.microsoftEmail is string && data.microsoftEmail.size() <= 254)) &&
-        (!('googleEmail' in data) || (data.googleEmail is string && data.googleEmail.size() <= 254)) &&
-        (!('sedSituation' in data) || (data.sedSituation is string && data.sedSituation.size() <= 80)) &&
-        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
-    }
-
-    function isValidTeacher(data) {
-      return data.keys().hasAll(['id', 'name', 'role', 'school', 'disciplines', 'turmas', 'email', 'status', 'adminEmails', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'role', 'school', 'disciplines', 'turmas', 'schedules', 'email', 'cpf', 'matricula', 'status', 'revokedAt', 'revokedBy', 'authUid', 'adminEmails', 'ownerUid', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
-        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
-        data.role in ['professor', 'coordenador', 'diretor', 'vice-diretor', 'admin-geral', 'super-admin'] &&
-        data.school is map &&
-        data.disciplines is list && data.disciplines.size() <= 30 &&
-        data.turmas is list && data.turmas.size() <= 50 &&
-        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
-        data.status in ['approved', 'pending', 'rejected', 'revoked'] &&
-        data.adminEmails is list && data.adminEmails.size() >= 1 && data.adminEmails.size() <= 10 && data.adminEmails[0] is string &&
-        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
-        data.serverCreatedAt is timestamp &&
-        data.serverUpdatedAt is timestamp &&
-        (!('schedules' in data) || (data.schedules is string && data.schedules.size() <= 300)) &&
-        (!('cpf' in data) || (data.cpf is string && data.cpf.size() <= 20)) &&
-        (!('matricula' in data) || (data.matricula is string && data.matricula.size() <= 40)) &&
-        (!('revokedAt' in data) || (data.revokedAt is string && data.revokedAt.size() <= 64)) &&
-        (!('revokedBy' in data) || (data.revokedBy is string && data.revokedBy.size() <= 150)) &&
-        (!('authUid' in data) || (data.authUid is string && data.authUid.size() <= 128)) &&
-        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
-    }
-
-    function isValidTurma(data) {
-      return data.keys().hasAll(['id', 'name', 'year', 'status', 'teachers', 'disciplines', 'createdAt', 'authorizedEmails', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'year', 'status', 'teachers', 'disciplines', 'createdAt', 'schoolName', 'authorizedEmails', 'ownerUid', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
-        data.name is string && data.name.size() >= 1 && data.name.size() <= 50 &&
-        data.year is string && data.year.size() >= 4 && data.year.size() <= 16 &&
-        data.status in ['active', 'archived'] &&
-        data.teachers is list && data.teachers.size() <= 30 &&
-        data.disciplines is list && data.disciplines.size() <= 30 &&
-        data.createdAt is string && data.createdAt.size() >= 4 && data.createdAt.size() <= 64 &&
-        data.authorizedEmails is list && data.authorizedEmails.size() >= 1 && data.authorizedEmails.size() <= 30 && data.authorizedEmails[0] is string &&
-        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
-        data.serverCreatedAt is timestamp &&
-        data.serverUpdatedAt is timestamp &&
-        (!('schoolName' in data) || (data.schoolName is string && data.schoolName.size() <= 200)) &&
-        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
-    }
-
-    function isValidAuditLog(data) {
-      return data.keys().hasAll(['id', 'timestamp', 'action', 'userId', 'userName', 'userRole', 'details', 'schoolName', 'userUid', 'adminEmails', 'serverCreatedAt']) &&
-        data.keys().hasOnly(['id', 'timestamp', 'action', 'userId', 'userName', 'userRole', 'details', 'schoolName', 'userUid', 'userEmail', 'adminEmails', 'serverCreatedAt']) &&
-        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
-        data.timestamp is string && data.timestamp.size() >= 4 && data.timestamp.size() <= 64 &&
-        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
-        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
-        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 150 &&
-        data.userRole is string && data.userRole.size() >= 1 && data.userRole.size() <= 50 &&
-        data.details is string && data.details.size() >= 1 && data.details.size() <= 2000 &&
-        data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200 &&
-        data.userUid is string && data.userUid.size() >= 1 && data.userUid.size() <= 128 &&
-        data.adminEmails is list && data.adminEmails.size() >= 1 && data.adminEmails.size() <= 10 && data.adminEmails[0] is string &&
-        data.serverCreatedAt is timestamp &&
-        (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 254));
-    }
-
-    function isValidClassObservation(data) {
-      return data.keys().hasAll(['id', 'date', 'createdBy', 'createdById', 'discipline', 'turma', 'bimestre', 'text', 'desenvolvimentoAula', 'pontosFortes', 'pontosAtencao', 'pontosCriticos', 'estrategiasAplicadas', 'resultadoObtido', 'associatedStudentIds', 'createdAt', 'authorizedEmails', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.keys().hasOnly(['id', 'date', 'createdBy', 'createdById', 'discipline', 'turma', 'bimestre', 'aula', 'text', 'attachments', 'mediaRefs', 'desenvolvimentoAula', 'pontosFortes', 'pontosAtencao', 'pontosCriticos', 'estrategiasAplicadas', 'resultadoObtido', 'associatedStudentIds', 'createdAt', 'authorizedEmails', 'ownerUid', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
-        data.date is string && data.date.size() >= 4 && data.date.size() <= 64 &&
-        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 150 &&
-        data.createdById is string && data.createdById.size() >= 1 && data.createdById.size() <= 128 &&
-        data.discipline is string && data.discipline.size() >= 1 && data.discipline.size() <= 120 &&
-        data.turma is string && data.turma.size() >= 1 && data.turma.size() <= 50 &&
-        data.bimestre is string && data.bimestre.size() >= 1 && data.bimestre.size() <= 50 &&
-        data.text is string && data.text.size() >= 1 && data.text.size() <= 4000 &&
-        data.desenvolvimentoAula is string && data.desenvolvimentoAula.size() <= 4000 &&
-        data.pontosFortes is list && data.pontosFortes.size() <= 30 &&
-        data.pontosAtencao is list && data.pontosAtencao.size() <= 30 &&
-        data.pontosCriticos is list && data.pontosCriticos.size() <= 30 &&
-        data.estrategiasAplicadas is list && data.estrategiasAplicadas.size() <= 30 &&
-        data.resultadoObtido is string && data.resultadoObtido.size() <= 120 &&
-        data.associatedStudentIds is list && data.associatedStudentIds.size() <= 100 &&
-        data.createdAt is string && data.createdAt.size() >= 4 && data.createdAt.size() <= 64 &&
-        data.authorizedEmails is list && data.authorizedEmails.size() >= 1 && data.authorizedEmails.size() <= 30 && data.authorizedEmails[0] is string &&
-        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
-        data.serverCreatedAt is timestamp &&
-        data.serverUpdatedAt is timestamp &&
-        (!('aula' in data) || (data.aula is string && data.aula.size() <= 300)) &&
-        (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
-        (!('mediaRefs' in data) || (data.mediaRefs is list && data.mediaRefs.size() <= 10)) &&
-        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
-    }
-
-    function isValidPlatformGoal(data) {
-      return data.keys().hasAll(['id', 'scopeType', 'scopeValue', 'anoLetivo', 'schoolName', 'indicators', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.keys().hasOnly(['id', 'scopeType', 'scopeValue', 'anoLetivo', 'schoolName', 'indicators', 'updatedAt', 'updatedBy', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
-        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
-        data.scopeType in ['escola', 'serie', 'turma', 'general'] &&
-        data.scopeValue is string && data.scopeValue.size() >= 1 && data.scopeValue.size() <= 200 &&
-        data.anoLetivo is string && data.anoLetivo.size() >= 4 && data.anoLetivo.size() <= 16 &&
-        data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200 &&
-        data.indicators is list && data.indicators.size() <= 50 &&
-        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
-        data.serverCreatedAt is timestamp &&
-        data.serverUpdatedAt is timestamp &&
-        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
-        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 150));
-    }
-
-    // 4. Collection Rules
     match /users/{userId} {
+      function isValidUserAccount(data) {
+        return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'teacherId', 'schoolName', 'turmas', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'teacherId', 'schoolName', 'schoolId', 'independentSchool', 'turmas', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+          data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+          data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 150 &&
+          data.role in ['professor', 'coordenador', 'diretor', 'vice-diretor', 'admin-geral', 'super-admin'] &&
+          data.status in ['approved', 'pending', 'rejected', 'revoked'] &&
+          data.teacherId is string && data.teacherId.size() >= 1 && data.teacherId.size() <= 128 &&
+          data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200 &&
+          (!('schoolId' in data) || (data.schoolId is string && data.schoolId.size() >= 1 && data.schoolId.size() <= 128)) &&
+          (!('independentSchool' in data) || data.independentSchool is bool) &&
+          data.turmas is list && data.turmas.size() <= 50 &&
+          (data.turmas.size() == 0 || data.turmas[0] is string) &&
+          data.serverCreatedAt is timestamp &&
+          data.serverUpdatedAt is timestamp;
+      }
+
       allow get: if isVerifiedEmail() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
-      allow list: if isVerifiedEmail() && (isBootstrapAdmin() || existing().uid == request.auth.uid);
+      allow list: if isVerifiedEmail() && (isBootstrapAdmin() || resource.data.uid == request.auth.uid);
       allow create: if isVerifiedEmail() &&
         isValidId(userId) &&
-        isValidUserAccount(incoming()) &&
-        incoming().uid == userId &&
-        incoming().serverCreatedAt == request.time &&
-        incoming().serverUpdatedAt == request.time && (
+        isValidUserAccount(request.resource.data) &&
+        request.resource.data.uid == userId &&
+        request.resource.data.serverCreatedAt == request.time &&
+        request.resource.data.serverUpdatedAt == request.time && (
           isBootstrapAdmin() ||
           isAdmin() ||
           (
             request.auth.uid == userId &&
-            incoming().email == authEmailLower() &&
-            exists(/databases/$(database)/documents/teachers/$(incoming().teacherId)) &&
-            get(/databases/$(database)/documents/teachers/$(incoming().teacherId)).data.email == authEmailLower() &&
-            get(/databases/$(database)/documents/teachers/$(incoming().teacherId)).data.status == 'approved' &&
-            incoming().role == get(/databases/$(database)/documents/teachers/$(incoming().teacherId)).data.role &&
-            incoming().status == 'approved'
+            request.resource.data.email == authEmailLower() &&
+            request.resource.data.role == 'professor' &&
+            request.resource.data.status in ['approved', 'pending']
           ) ||
           (
             request.auth.uid == userId &&
-            incoming().email == authEmailLower() &&
-            incoming().role == 'professor' &&
-            incoming().status == 'pending'
+            request.resource.data.email == authEmailLower() &&
+            exists(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)) &&
+            get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.email == authEmailLower() &&
+            get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.status == 'approved' &&
+            request.resource.data.role == get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.role &&
+            request.resource.data.status == 'approved'
+          ) ||
+          (
+            request.auth.uid == userId &&
+            request.resource.data.email == authEmailLower() &&
+            request.resource.data.role == 'professor' &&
+            request.resource.data.status == 'approved' &&
+            request.resource.data.independentSchool == true &&
+            ('schoolId' in request.resource.data) &&
+            exists(/databases/$(database)/documents/schools/$(request.resource.data.schoolId)) &&
+            get(/databases/$(database)/documents/schools/$(request.resource.data.schoolId)).data.createdByUid == request.auth.uid &&
+            request.resource.data.schoolName == get(/databases/$(database)/documents/schools/$(request.resource.data.schoolId)).data.name
           )
         );
       allow update: if isVerifiedEmail() &&
         isValidId(userId) &&
-        isValidUserAccount(incoming()) &&
-        incoming().uid == existing().uid &&
-        incoming().serverCreatedAt == existing().serverCreatedAt &&
-        incoming().serverUpdatedAt == request.time && (
+        isValidUserAccount(request.resource.data) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.serverCreatedAt == resource.data.serverCreatedAt &&
+        request.resource.data.serverUpdatedAt == request.time && (
           isAdmin() ||
           (
             request.auth.uid == userId &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'serverUpdatedAt']) &&
-            incoming().role == existing().role &&
-            incoming().status == existing().status
+            request.resource.data.email == authEmailLower() &&
+            request.resource.data.email == resource.data.email &&
+            request.resource.data.role == 'professor' &&
+            !(resource.data.status in ['revoked', 'rejected']) &&
+            request.resource.data.status in ['approved', 'pending'] &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'status', 'teacherId', 'turmas', 'schoolName', 'schoolId', 'independentSchool', 'displayName', 'serverUpdatedAt'])
+          ) ||
+          (
+            request.auth.uid == userId &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'serverUpdatedAt']) &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.status == resource.data.status
+          ) ||
+          (
+            isApprovedIndependentFounder() &&
+            request.auth.uid == userId &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['turmas', 'displayName', 'serverUpdatedAt']) &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.status == resource.data.status &&
+            request.resource.data.schoolName == resource.data.schoolName &&
+            request.resource.data.independentSchool == resource.data.independentSchool
+          ) ||
+          (
+            request.auth.uid == userId &&
+            request.resource.data.email == authEmailLower() &&
+            request.resource.data.email == resource.data.email &&
+            resource.data.status in ['pending', 'approved', 'revoked', 'rejected'] &&
+            request.resource.data.status == 'approved' &&
+            exists(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)) &&
+            get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.email == authEmailLower() &&
+            get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.status == 'approved' &&
+            request.resource.data.role == get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.role &&
+            request.resource.data.schoolName == get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.school.name &&
+            request.resource.data.turmas == get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.turmas &&
+            (
+              (!('independentSchool' in request.resource.data) && (!('independentSchool' in get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data) || get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.independentSchool != true)) ||
+              (request.resource.data.independentSchool == true && get(/databases/$(database)/documents/teachers/$(request.resource.data.teacherId)).data.independentSchool == true)
+            ) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'status', 'teacherId', 'turmas', 'schoolName', 'schoolId', 'independentSchool', 'displayName', 'serverUpdatedAt'])
           )
         );
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isVerifiedEmail() && isValidId(userId) && (
+        isAdmin() ||
+        (request.auth.uid == userId && !isBootstrapAdmin())
+      );
     }
 
     match /students/{studentId} {
+      function isValidStudent(data) {
+        return data.keys().hasAll(['id', 'ra', 'name', 'turma', 'responsibles', 'metrics', 'attendanceRate', 'timeline', 'authorizedEmails', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.keys().hasOnly(['id', 'ra', 'name', 'turma', 'birthDate', 'photoUrl', 'responsibles', 'specialNeeds', 'aeeProfile', 'generalObservations', 'administrativeNotes', 'metrics', 'platformStatus', 'pendingPlatforms', 'platformStatusUpdatedAt', 'platformStatusUpdatedBy', 'attendanceRate', 'timeline', 'status', 'archivedAt', 'archivedReason', 'destinationSchool', 'transferHistory', 'schoolName', 'callNumber', 'microsoftEmail', 'googleEmail', 'sedSituation', 'authorizedEmails', 'ownerUid', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+          data.ra is string && data.ra.size() >= 1 && data.ra.size() <= 64 &&
+          data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+          data.turma is string && data.turma.size() >= 1 && data.turma.size() <= 50 &&
+          data.responsibles is list && data.responsibles.size() <= 10 &&
+          data.metrics is map &&
+          (data.attendanceRate is int || data.attendanceRate is float) && data.attendanceRate >= 0 && data.attendanceRate <= 100 &&
+          data.timeline is list && data.timeline.size() <= 500 &&
+          data.authorizedEmails is list && data.authorizedEmails.size() >= 1 && data.authorizedEmails.size() <= 30 && data.authorizedEmails[0] is string &&
+          data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+          data.serverCreatedAt is timestamp &&
+          data.serverUpdatedAt is timestamp &&
+          (!('birthDate' in data) || (data.birthDate is string && data.birthDate.size() <= 32)) &&
+          (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+          (!('specialNeeds' in data) || (data.specialNeeds is string && data.specialNeeds.size() <= 500)) &&
+          (!('aeeProfile' in data) || (
+            data.aeeProfile is map &&
+            data.aeeProfile.keys().hasOnly(['hasPei', 'learningProfile', 'adaptations', 'allergies', 'medications', 'emergencyContact']) &&
+            (!('hasPei' in data.aeeProfile) || data.aeeProfile.hasPei is bool) &&
+            (!('learningProfile' in data.aeeProfile) || (data.aeeProfile.learningProfile is string && data.aeeProfile.learningProfile.size() <= 500)) &&
+            (!('adaptations' in data.aeeProfile) || (data.aeeProfile.adaptations is string && data.aeeProfile.adaptations.size() <= 500)) &&
+            (!('allergies' in data.aeeProfile) || (data.aeeProfile.allergies is string && data.aeeProfile.allergies.size() <= 500)) &&
+            (!('medications' in data.aeeProfile) || (data.aeeProfile.medications is string && data.aeeProfile.medications.size() <= 500)) &&
+            (!('emergencyContact' in data.aeeProfile) || (data.aeeProfile.emergencyContact is string && data.aeeProfile.emergencyContact.size() <= 200))
+          )) &&
+          (!('generalObservations' in data) || (data.generalObservations is string && data.generalObservations.size() <= 2000)) &&
+          (!('administrativeNotes' in data) || (data.administrativeNotes is string && data.administrativeNotes.size() <= 2000)) &&
+          (!('platformStatus' in data) || data.platformStatus in ['sim', 'nao', 'parcial']) &&
+          (!('pendingPlatforms' in data) || (data.pendingPlatforms is list && data.pendingPlatforms.size() <= 10)) &&
+          (!('platformStatusUpdatedAt' in data) || (data.platformStatusUpdatedAt is string && data.platformStatusUpdatedAt.size() <= 64)) &&
+          (!('platformStatusUpdatedBy' in data) || (data.platformStatusUpdatedBy is string && data.platformStatusUpdatedBy.size() <= 150)) &&
+          (!('status' in data) || data.status in ['active', 'archived', 'transferred_school']) &&
+          (!('archivedAt' in data) || (data.archivedAt is string && data.archivedAt.size() <= 64)) &&
+          (!('archivedReason' in data) || (data.archivedReason is string && data.archivedReason.size() <= 500)) &&
+          (!('destinationSchool' in data) || (data.destinationSchool is string && data.destinationSchool.size() <= 200)) &&
+          (!('transferHistory' in data) || (data.transferHistory is list && data.transferHistory.size() <= 50)) &&
+          (!('schoolName' in data) || (data.schoolName is string && data.schoolName.size() <= 200)) &&
+          (!('callNumber' in data) || ((data.callNumber is int || data.callNumber is float) && data.callNumber >= 0 && data.callNumber <= 999)) &&
+          (!('microsoftEmail' in data) || (data.microsoftEmail is string && data.microsoftEmail.size() <= 254)) &&
+          (!('googleEmail' in data) || (data.googleEmail is string && data.googleEmail.size() <= 254)) &&
+          (!('sedSituation' in data) || (data.sedSituation is string && data.sedSituation.size() <= 80)) &&
+          (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+      }
+
+      function isValidStudentPedagogicalUpdate(data) {
+        return data.keys().hasAll(['metrics', 'timeline', 'serverUpdatedAt']) &&
+          data.metrics is map &&
+          data.timeline is list && data.timeline.size() <= 500 &&
+          data.serverUpdatedAt is timestamp &&
+          (!('specialNeeds' in data) || (data.specialNeeds is string && data.specialNeeds.size() <= 500)) &&
+          (!('aeeProfile' in data) || (
+            data.aeeProfile is map &&
+            data.aeeProfile.keys().hasOnly(['hasPei', 'learningProfile', 'adaptations', 'allergies', 'medications', 'emergencyContact']) &&
+            (!('hasPei' in data.aeeProfile) || data.aeeProfile.hasPei is bool) &&
+            (!('learningProfile' in data.aeeProfile) || (data.aeeProfile.learningProfile is string && data.aeeProfile.learningProfile.size() <= 500)) &&
+            (!('adaptations' in data.aeeProfile) || (data.aeeProfile.adaptations is string && data.aeeProfile.adaptations.size() <= 500)) &&
+            (!('allergies' in data.aeeProfile) || (data.aeeProfile.allergies is string && data.aeeProfile.allergies.size() <= 500)) &&
+            (!('medications' in data.aeeProfile) || (data.aeeProfile.medications is string && data.aeeProfile.medications.size() <= 500)) &&
+            (!('emergencyContact' in data.aeeProfile) || (data.aeeProfile.emergencyContact is string && data.aeeProfile.emergencyContact.size() <= 200))
+          )) &&
+          (!('generalObservations' in data) || (data.generalObservations is string && data.generalObservations.size() <= 2000)) &&
+          (!('platformStatus' in data) || data.platformStatus in ['sim', 'nao', 'parcial']) &&
+          (!('pendingPlatforms' in data) || (data.pendingPlatforms is list && data.pendingPlatforms.size() <= 10)) &&
+          (!('platformStatusUpdatedAt' in data) || (data.platformStatusUpdatedAt is string && data.platformStatusUpdatedAt.size() <= 64)) &&
+          (!('platformStatusUpdatedBy' in data) || (data.platformStatusUpdatedBy is string && data.platformStatusUpdatedBy.size() <= 150)) &&
+          (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+      }
+
+      function isValidStudentUpdate(data) {
+        return isValidStudent(data) || (isApprovedProfessor() && isValidStudentPedagogicalUpdate(data));
+      }
+
       allow get: if isVerifiedEmail() && isValidId(studentId) && (
         isAdmin() ||
-        (isApprovedProfessor() && existing().turma in getUserData().turmas)
+        (isApprovedProfessor() && (
+          (!('schoolName' in resource.data) || !(resource.data.schoolName is string) || resource.data.schoolName == '' || resource.data.schoolName == getUserSchoolName()) ||
+          (resource.data.turma in getUserTurmas()) ||
+          (resource.data.authorizedEmails is list && resource.data.authorizedEmails.size() <= 30 && authEmailLower() in resource.data.authorizedEmails)
+        )) ||
+        (isApprovedIndependentFounder() && (resource == null || resource.data.schoolName == getUserSchoolName()))
       );
       allow list: if isVerifiedEmail() && (
-        isBootstrapAdmin() ||
-        (existing().authorizedEmails is list && existing().authorizedEmails.size() <= 30 && authEmailLower() in existing().authorizedEmails)
+        isSuperAdminRole() ||
+        (isAdmin() && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName()) ||
+        (isApprovedIndependentFounder() && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName()) ||
+        (isApprovedProfessor() && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName()) ||
+        (resource.data.authorizedEmails is list && resource.data.authorizedEmails.size() <= 30 && authEmailLower() in resource.data.authorizedEmails)
       );
       allow create: if isVerifiedEmail() &&
         isValidId(studentId) &&
-        isValidStudent(incoming()) &&
-        incoming().id == studentId &&
-        incoming().ownerUid == request.auth.uid &&
-        incoming().serverCreatedAt == request.time &&
-        incoming().serverUpdatedAt == request.time && (
+        isValidStudent(request.resource.data) &&
+        request.resource.data.id == studentId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.serverCreatedAt == request.time &&
+        request.resource.data.serverUpdatedAt == request.time && (
           isAdmin() ||
-          (isApprovedProfessor() && incoming().turma in getUserData().turmas)
+          (isApprovedProfessor() && (!('schoolName' in request.resource.data) || request.resource.data.schoolName == getUserSchoolName())) ||
+          (isApprovedIndependentFounder() && request.resource.data.schoolName == getUserSchoolName())
         );
       allow update: if isVerifiedEmail() &&
         isValidId(studentId) &&
-        isValidStudent(incoming()) &&
-        incoming().id == existing().id &&
-        ((!('ownerUid' in existing()) && isAdmin()) || incoming().ownerUid == existing().ownerUid) &&
-        ((!('serverCreatedAt' in existing()) && isAdmin()) || incoming().serverCreatedAt == existing().serverCreatedAt) &&
-        incoming().serverUpdatedAt == request.time && (
+        isValidStudentUpdate(request.resource.data) &&
+        (!('id' in resource.data) ? (isAdmin() || !('id' in request.resource.data)) : request.resource.data.id == resource.data.id) &&
+        (!('ownerUid' in resource.data) ? (isAdmin() || !('ownerUid' in request.resource.data)) : request.resource.data.ownerUid == resource.data.ownerUid) &&
+        (!('serverCreatedAt' in resource.data) ? (isAdmin() || !('serverCreatedAt' in request.resource.data)) : request.resource.data.serverCreatedAt == resource.data.serverCreatedAt) &&
+        request.resource.data.serverUpdatedAt == request.time && (
           isAdmin() ||
+          (isApprovedIndependentFounder() && resource.data.schoolName == getUserSchoolName() && request.resource.data.schoolName == getUserSchoolName()) ||
           (
             isApprovedProfessor() &&
-            existing().turma in getUserData().turmas &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['timeline', 'platformStatus', 'pendingPlatforms', 'platformStatusUpdatedAt', 'platformStatusUpdatedBy', 'metrics', 'generalObservations', 'updatedAt', 'serverUpdatedAt'])
+            (
+              (!('schoolName' in resource.data) || !(resource.data.schoolName is string) || resource.data.schoolName == '' || resource.data.schoolName == getUserSchoolName()) ||
+              (resource.data.turma in getUserTurmas()) ||
+              (resource.data.authorizedEmails is list && resource.data.authorizedEmails.size() <= 30 && authEmailLower() in resource.data.authorizedEmails)
+            ) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['timeline', 'platformStatus', 'pendingPlatforms', 'platformStatusUpdatedAt', 'platformStatusUpdatedBy', 'metrics', 'generalObservations', 'aeeProfile', 'specialNeeds', 'updatedAt', 'serverUpdatedAt'])
           )
         );
-      allow delete: if isAdmin() && isValidId(studentId);
+      allow delete: if isValidId(studentId) && (
+        isAdmin() ||
+        (isApprovedIndependentFounder() && resource.data.schoolName == getUserSchoolName())
+      );
     }
 
     match /teachers/{teacherId} {
+      function isValidTeacher(data) {
+        return data.keys().hasAll(['id', 'name', 'role', 'school', 'disciplines', 'turmas', 'email', 'status', 'adminEmails', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.keys().hasOnly(['id', 'name', 'role', 'school', 'schoolId', 'independentSchool', 'disciplines', 'turmas', 'schedules', 'email', 'cpf', 'matricula', 'status', 'revokedAt', 'revokedBy', 'authUid', 'adminEmails', 'ownerUid', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+          data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+          data.role in ['professor', 'coordenador', 'diretor', 'vice-diretor', 'admin-geral', 'super-admin'] &&
+          data.school is map &&
+          ('name' in data.school) && data.school.name is string && data.school.name.size() >= 1 && data.school.name.size() <= 200 &&
+          (!('schoolId' in data) || (data.schoolId is string && data.schoolId.size() >= 1 && data.schoolId.size() <= 128)) &&
+          (!('independentSchool' in data) || data.independentSchool is bool) &&
+          data.disciplines is list && data.disciplines.size() <= 30 &&
+          data.turmas is list && data.turmas.size() <= 50 &&
+          data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+          data.status in ['approved', 'pending', 'rejected', 'revoked'] &&
+          data.adminEmails is list && data.adminEmails.size() >= 1 && data.adminEmails.size() <= 10 && data.adminEmails[0] is string &&
+          data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+          data.serverCreatedAt is timestamp &&
+          data.serverUpdatedAt is timestamp &&
+          (!('schedules' in data) || (data.schedules is string && data.schedules.size() <= 300)) &&
+          (!('cpf' in data) || (data.cpf is string && data.cpf.size() <= 20)) &&
+          (!('matricula' in data) || (data.matricula is string && data.matricula.size() <= 40)) &&
+          (!('revokedAt' in data) || (data.revokedAt is string && data.revokedAt.size() <= 64)) &&
+          (!('revokedBy' in data) || (data.revokedBy is string && data.revokedBy.size() <= 150)) &&
+          (!('authUid' in data) || (data.authUid is string && data.authUid.size() <= 128)) &&
+          (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+      }
+
       allow get: if isVerifiedEmail() && isValidId(teacherId) && (
         isAdmin() ||
-        existing().authUid == request.auth.uid ||
-        existing().email == authEmailLower()
+        resource.data.authUid == request.auth.uid ||
+        resource.data.email == authEmailLower()
       );
       allow list: if isVerifiedEmail() && (
-        isBootstrapAdmin() ||
-        existing().authUid == request.auth.uid ||
-        existing().email == authEmailLower() ||
-        (existing().adminEmails is list && existing().adminEmails.size() <= 10 && authEmailLower() in existing().adminEmails)
+        isSuperAdminRole() ||
+        (isAdmin() && resource.data.school is map && resource.data.school.name is string && resource.data.school.name.size() >= 1 && resource.data.school.name == getUserSchoolName()) ||
+        resource.data.authUid == request.auth.uid ||
+        resource.data.email == authEmailLower() ||
+        (resource.data.adminEmails is list && resource.data.adminEmails.size() <= 10 && authEmailLower() in resource.data.adminEmails)
       );
       allow create: if isVerifiedEmail() &&
         isValidId(teacherId) &&
-        isValidTeacher(incoming()) &&
-        incoming().id == teacherId &&
-        incoming().ownerUid == request.auth.uid &&
-        incoming().serverCreatedAt == request.time &&
-        incoming().serverUpdatedAt == request.time &&
-        isAdmin();
-      allow update: if isVerifiedEmail() &&
-        isValidId(teacherId) &&
-        isValidTeacher(incoming()) &&
-        incoming().id == existing().id &&
-        ((!('ownerUid' in existing()) && isAdmin()) || incoming().ownerUid == existing().ownerUid) &&
-        ((!('serverCreatedAt' in existing()) && isAdmin()) || incoming().serverCreatedAt == existing().serverCreatedAt) &&
-        incoming().serverUpdatedAt == request.time && (
+        isValidTeacher(request.resource.data) &&
+        request.resource.data.id == teacherId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.serverCreatedAt == request.time &&
+        request.resource.data.serverUpdatedAt == request.time && (
           isAdmin() ||
           (
-            (existing().authUid == request.auth.uid || existing().email == authEmailLower()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'disciplines', 'schedules', 'authUid', 'updatedAt', 'serverUpdatedAt']) &&
-            incoming().role == existing().role &&
-            incoming().status == existing().status
+            request.resource.data.email == authEmailLower() &&
+            request.resource.data.authUid == request.auth.uid &&
+            request.resource.data.role == 'professor' &&
+            request.resource.data.status in ['approved', 'pending']
+          ) ||
+          (
+            request.resource.data.email == authEmailLower() &&
+            request.resource.data.authUid == request.auth.uid &&
+            request.resource.data.role == 'professor' &&
+            request.resource.data.status == 'approved' &&
+            request.resource.data.independentSchool == true &&
+            ('schoolId' in request.resource.data) &&
+            exists(/databases/$(database)/documents/schools/$(request.resource.data.schoolId)) &&
+            get(/databases/$(database)/documents/schools/$(request.resource.data.schoolId)).data.createdByUid == request.auth.uid
           )
         );
-      allow delete: if isAdmin() && isValidId(teacherId);
+      allow update: if isVerifiedEmail() &&
+        isValidId(teacherId) &&
+        isValidTeacher(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        ((!('ownerUid' in resource.data) && isAdmin()) || request.resource.data.ownerUid == resource.data.ownerUid) &&
+        ((!('serverCreatedAt' in resource.data) && isAdmin()) || request.resource.data.serverCreatedAt == resource.data.serverCreatedAt) &&
+        request.resource.data.serverUpdatedAt == request.time && (
+          isAdmin() ||
+          (
+            (resource.data.authUid == request.auth.uid || resource.data.email == authEmailLower()) &&
+            request.resource.data.email == resource.data.email &&
+            request.resource.data.email == authEmailLower() &&
+            request.resource.data.role == 'professor' &&
+            !(resource.data.status in ['revoked', 'rejected']) &&
+            request.resource.data.status in ['approved', 'pending'] &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'school', 'schoolId', 'independentSchool', 'disciplines', 'turmas', 'schedules', 'authUid', 'role', 'status', 'updatedAt', 'serverUpdatedAt'])
+          ) ||
+          (
+            (resource.data.authUid == request.auth.uid || resource.data.email == authEmailLower()) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'disciplines', 'schedules', 'authUid', 'updatedAt', 'serverUpdatedAt']) &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.status == resource.data.status
+          ) ||
+          (
+            isApprovedIndependentFounder() &&
+            (resource.data.authUid == request.auth.uid || resource.data.email == authEmailLower()) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'disciplines', 'schedules', 'turmas', 'authUid', 'updatedAt', 'serverUpdatedAt']) &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.status == resource.data.status &&
+            request.resource.data.independentSchool == resource.data.independentSchool
+          )
+        );
+      allow delete: if isVerifiedEmail() && isValidId(teacherId) && (
+        isAdmin() ||
+        (!isBootstrapAdmin() && (resource.data.authUid == request.auth.uid || resource.data.email == authEmailLower()))
+      );
     }
 
     match /turmas/{turmaId} {
+      function isValidTurma(data) {
+        return data.keys().hasAll(['id', 'name', 'year', 'status', 'teachers', 'disciplines', 'createdAt', 'authorizedEmails', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.keys().hasOnly(['id', 'name', 'year', 'status', 'teachers', 'disciplines', 'createdAt', 'schoolName', 'authorizedEmails', 'ownerUid', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+          data.name is string && data.name.size() >= 1 && data.name.size() <= 50 &&
+          data.year is string && data.year.size() >= 4 && data.year.size() <= 16 &&
+          data.status in ['active', 'archived'] &&
+          data.teachers is list && data.teachers.size() <= 30 &&
+          data.disciplines is list && data.disciplines.size() <= 30 &&
+          data.createdAt is string && data.createdAt.size() >= 4 && data.createdAt.size() <= 64 &&
+          data.authorizedEmails is list && data.authorizedEmails.size() >= 1 && data.authorizedEmails.size() <= 30 && data.authorizedEmails[0] is string &&
+          data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+          data.serverCreatedAt is timestamp &&
+          data.serverUpdatedAt is timestamp &&
+          (!('schoolName' in data) || (data.schoolName is string && data.schoolName.size() <= 200)) &&
+          (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+      }
+
       allow get: if isVerifiedEmail() && isValidId(turmaId) && (
         isAdmin() ||
-        (isApprovedProfessor() && existing().name in getUserData().turmas)
+        (isApprovedProfessor() && (
+          resource.data.name in getUserTurmas() ||
+          (resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName())
+        )) ||
+        (isApprovedIndependentFounder() && resource.data.schoolName == getUserSchoolName())
       );
       allow list: if isVerifiedEmail() && (
-        isBootstrapAdmin() ||
-        (existing().authorizedEmails is list && existing().authorizedEmails.size() <= 30 && authEmailLower() in existing().authorizedEmails)
+        isSuperAdminRole() ||
+        ((isAdmin() || isApprovedProfessor()) && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName()) ||
+        (resource.data.authorizedEmails is list && resource.data.authorizedEmails.size() <= 30 && authEmailLower() in resource.data.authorizedEmails)
       );
       allow create: if isVerifiedEmail() &&
         isValidId(turmaId) &&
-        isValidTurma(incoming()) &&
-        incoming().id == turmaId &&
-        incoming().ownerUid == request.auth.uid &&
-        incoming().serverCreatedAt == request.time &&
-        incoming().serverUpdatedAt == request.time &&
-        isAdmin();
+        isValidTurma(request.resource.data) &&
+        request.resource.data.id == turmaId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.serverCreatedAt == request.time &&
+        request.resource.data.serverUpdatedAt == request.time && (
+          isAdmin() ||
+          (isApprovedIndependentFounder() && request.resource.data.schoolName == getUserSchoolName())
+        );
       allow update: if isVerifiedEmail() &&
         isValidId(turmaId) &&
-        isValidTurma(incoming()) &&
-        incoming().id == existing().id &&
-        ((!('ownerUid' in existing()) && isAdmin()) || incoming().ownerUid == existing().ownerUid) &&
-        ((!('serverCreatedAt' in existing()) && isAdmin()) || incoming().serverCreatedAt == existing().serverCreatedAt) &&
-        ((!('createdAt' in existing()) && isAdmin()) || incoming().createdAt == existing().createdAt) &&
-        incoming().serverUpdatedAt == request.time &&
-        isAdmin();
-      allow delete: if false;
+        isValidTurma(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        ((!('ownerUid' in resource.data) && isAdmin()) || request.resource.data.ownerUid == resource.data.ownerUid) &&
+        ((!('serverCreatedAt' in resource.data) && isAdmin()) || request.resource.data.serverCreatedAt == resource.data.serverCreatedAt) &&
+        ((!('createdAt' in resource.data) && isAdmin()) || request.resource.data.createdAt == resource.data.createdAt) &&
+        request.resource.data.serverUpdatedAt == request.time && (
+          isAdmin() ||
+          (isApprovedIndependentFounder() && resource.data.schoolName == getUserSchoolName() && request.resource.data.schoolName == getUserSchoolName())
+        );
+      allow delete: if isVerifiedEmail() && isValidId(turmaId) && (
+        isSuperAdminRole() ||
+        (isAdmin() && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName())
+      );
     }
 
     match /auditLogs/{logId} {
+      function isValidAuditLog(data) {
+        return data.keys().hasAll(['id', 'timestamp', 'action', 'userId', 'userName', 'userRole', 'details', 'schoolName', 'userUid', 'adminEmails', 'serverCreatedAt']) &&
+          data.keys().hasOnly(['id', 'timestamp', 'action', 'userId', 'userName', 'userRole', 'details', 'schoolName', 'userUid', 'userEmail', 'adminEmails', 'serverCreatedAt']) &&
+          data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+          data.timestamp is string && data.timestamp.size() >= 4 && data.timestamp.size() <= 64 &&
+          data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+          data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+          data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 150 &&
+          data.userRole is string && data.userRole.size() >= 1 && data.userRole.size() <= 50 &&
+          data.details is string && data.details.size() >= 1 && data.details.size() <= 2000 &&
+          data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200 &&
+          data.userUid is string && data.userUid.size() >= 1 && data.userUid.size() <= 128 &&
+          data.adminEmails is list && data.adminEmails.size() >= 1 && data.adminEmails.size() <= 10 && data.adminEmails[0] is string &&
+          data.serverCreatedAt is timestamp &&
+          (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 254));
+      }
+
       allow get: if isVerifiedEmail() && isValidId(logId) && (
         isAdmin() ||
-        existing().userUid == request.auth.uid
+        resource.data.userUid == request.auth.uid
       );
       allow list: if isVerifiedEmail() && (
         isBootstrapAdmin() ||
-        existing().userUid == request.auth.uid ||
-        (existing().adminEmails is list && existing().adminEmails.size() <= 10 && authEmailLower() in existing().adminEmails)
+        resource.data.userUid == request.auth.uid ||
+        (resource.data.adminEmails is list && resource.data.adminEmails.size() <= 10 && authEmailLower() in resource.data.adminEmails)
       );
       allow create: if isVerifiedEmail() &&
         isValidId(logId) &&
-        isValidAuditLog(incoming()) &&
-        incoming().id == logId &&
-        incoming().userUid == request.auth.uid &&
-        incoming().serverCreatedAt == request.time &&
+        isValidAuditLog(request.resource.data) &&
+        request.resource.data.id == logId &&
+        request.resource.data.userUid == request.auth.uid &&
+        request.resource.data.serverCreatedAt == request.time &&
         (isAdmin() || isApprovedProfessor());
       allow update, delete: if false;
     }
 
     match /classObservations/{obsId} {
+      function isValidClassObservation(data) {
+        return data.keys().hasAll(['id', 'date', 'createdBy', 'createdById', 'discipline', 'turma', 'bimestre', 'text', 'desenvolvimentoAula', 'pontosFortes', 'pontosAtencao', 'pontosCriticos', 'estrategiasAplicadas', 'resultadoObtido', 'associatedStudentIds', 'createdAt', 'authorizedEmails', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.keys().hasOnly(['id', 'date', 'createdBy', 'createdById', 'discipline', 'turma', 'bimestre', 'aula', 'text', 'attachments', 'mediaRefs', 'desenvolvimentoAula', 'pontosFortes', 'pontosAtencao', 'pontosCriticos', 'estrategiasAplicadas', 'resultadoObtido', 'associatedStudentIds', 'schoolName', 'createdAt', 'authorizedEmails', 'ownerUid', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+          data.date is string && data.date.size() >= 4 && data.date.size() <= 64 &&
+          data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 150 &&
+          data.createdById is string && data.createdById.size() >= 1 && data.createdById.size() <= 128 &&
+          data.discipline is string && data.discipline.size() >= 1 && data.discipline.size() <= 120 &&
+          data.turma is string && data.turma.size() >= 1 && data.turma.size() <= 50 &&
+          data.bimestre is string && data.bimestre.size() >= 1 && data.bimestre.size() <= 50 &&
+          data.text is string && data.text.size() >= 1 && data.text.size() <= 4000 &&
+          data.desenvolvimentoAula is string && data.desenvolvimentoAula.size() <= 4000 &&
+          data.pontosFortes is list && data.pontosFortes.size() <= 30 &&
+          data.pontosAtencao is list && data.pontosAtencao.size() <= 30 &&
+          data.pontosCriticos is list && data.pontosCriticos.size() <= 30 &&
+          data.estrategiasAplicadas is list && data.estrategiasAplicadas.size() <= 30 &&
+          data.resultadoObtido is string && data.resultadoObtido.size() <= 120 &&
+          data.associatedStudentIds is list && data.associatedStudentIds.size() <= 100 &&
+          (!('schoolName' in data) || (data.schoolName is string && data.schoolName.size() <= 200)) &&
+          data.createdAt is string && data.createdAt.size() >= 4 && data.createdAt.size() <= 64 &&
+          data.authorizedEmails is list && data.authorizedEmails.size() >= 1 && data.authorizedEmails.size() <= 30 && data.authorizedEmails[0] is string &&
+          data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+          data.serverCreatedAt is timestamp &&
+          data.serverUpdatedAt is timestamp &&
+          (!('aula' in data) || (data.aula is string && data.aula.size() <= 300)) &&
+          (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
+          (!('mediaRefs' in data) || (data.mediaRefs is list && data.mediaRefs.size() <= 10)) &&
+          (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+      }
+
       allow get: if isVerifiedEmail() && isValidId(obsId) && (
         isAdmin() ||
-        (isApprovedProfessor() && existing().turma in getUserData().turmas)
+        resource.data.ownerUid == request.auth.uid ||
+        (isApprovedProfessor() && (
+          (resource.data.turma in getUserTurmas() && (!('schoolName' in resource.data) || resource.data.schoolName == getUserSchoolName())) ||
+          (resource.data.authorizedEmails is list && resource.data.authorizedEmails.size() <= 30 && authEmailLower() in resource.data.authorizedEmails)
+        )) ||
+        (isApprovedIndependentFounder() && resource.data.schoolName == getUserSchoolName())
       );
       allow list: if isVerifiedEmail() && (
-        isBootstrapAdmin() ||
-        (existing().authorizedEmails is list && existing().authorizedEmails.size() <= 30 && authEmailLower() in existing().authorizedEmails)
+        isSuperAdminRole() ||
+        (isAdmin() && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName()) ||
+        (isApprovedIndependentFounder() && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName()) ||
+        (isApprovedProfessor() && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName() && resource.data.turma in getUserTurmas()) ||
+        resource.data.ownerUid == request.auth.uid ||
+        (resource.data.authorizedEmails is list && resource.data.authorizedEmails.size() <= 30 && authEmailLower() in resource.data.authorizedEmails)
       );
       allow create: if isVerifiedEmail() &&
         isValidId(obsId) &&
-        isValidClassObservation(incoming()) &&
-        incoming().id == obsId &&
-        incoming().ownerUid == request.auth.uid &&
-        incoming().serverCreatedAt == request.time &&
-        incoming().serverUpdatedAt == request.time && (
+        isValidClassObservation(request.resource.data) &&
+        request.resource.data.id == obsId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.serverCreatedAt == request.time &&
+        request.resource.data.serverUpdatedAt == request.time && (
           isAdmin() ||
-          (isApprovedProfessor() && incoming().turma in getUserData().turmas)
+          (isApprovedIndependentFounder() && request.resource.data.schoolName == getUserSchoolName()) ||
+          (isApprovedProfessor() && request.resource.data.turma in getUserTurmas() && (!('schoolName' in request.resource.data) || request.resource.data.schoolName == getUserSchoolName()))
         );
       allow update: if isVerifiedEmail() &&
         isValidId(obsId) &&
-        isValidClassObservation(incoming()) &&
-        incoming().id == existing().id &&
-        ((!('ownerUid' in existing()) && isAdmin()) || incoming().ownerUid == existing().ownerUid) &&
-        ((!('serverCreatedAt' in existing()) && isAdmin()) || incoming().serverCreatedAt == existing().serverCreatedAt) &&
-        incoming().serverUpdatedAt == request.time && (
+        isValidClassObservation(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        ((!('ownerUid' in resource.data) && isAdmin()) || request.resource.data.ownerUid == resource.data.ownerUid) &&
+        ((!('serverCreatedAt' in resource.data) && isAdmin()) || request.resource.data.serverCreatedAt == resource.data.serverCreatedAt) &&
+        request.resource.data.serverUpdatedAt == request.time && (
           isAdmin() ||
+          (isApprovedIndependentFounder() && resource.data.schoolName == getUserSchoolName() && request.resource.data.schoolName == getUserSchoolName()) ||
           (
             isApprovedProfessor() &&
-            existing().ownerUid == request.auth.uid &&
-            existing().turma in getUserData().turmas &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['aula', 'text', 'desenvolvimentoAula', 'pontosFortes', 'pontosAtencao', 'pontosCriticos', 'estrategiasAplicadas', 'resultadoObtido', 'associatedStudentIds', 'attachments', 'mediaRefs', 'updatedAt', 'serverUpdatedAt'])
+            resource.data.ownerUid == request.auth.uid &&
+            (
+              (resource.data.turma in getUserTurmas() && (!('schoolName' in resource.data) || resource.data.schoolName == getUserSchoolName())) ||
+              (resource.data.authorizedEmails is list && resource.data.authorizedEmails.size() <= 30 && authEmailLower() in resource.data.authorizedEmails)
+            ) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['aula', 'text', 'desenvolvimentoAula', 'pontosFortes', 'pontosAtencao', 'pontosCriticos', 'estrategiasAplicadas', 'resultadoObtido', 'associatedStudentIds', 'attachments', 'mediaRefs', 'updatedAt', 'serverUpdatedAt'])
           )
         );
       allow delete: if isVerifiedEmail() && isValidId(obsId) && (
         isAdmin() ||
-        (isApprovedProfessor() && existing().ownerUid == request.auth.uid)
+        (isApprovedProfessor() && resource.data.ownerUid == request.auth.uid)
       );
     }
 
     match /platformGoals/{goalId} {
+      function isValidPlatformGoal(data) {
+        return data.keys().hasAll(['id', 'scopeType', 'scopeValue', 'anoLetivo', 'schoolName', 'indicators', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.keys().hasOnly(['id', 'scopeType', 'scopeValue', 'anoLetivo', 'schoolName', 'indicators', 'updatedAt', 'updatedBy', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+          data.scopeType in ['escola', 'serie', 'turma', 'general'] &&
+          data.scopeValue is string && data.scopeValue.size() >= 1 && data.scopeValue.size() <= 200 &&
+          data.anoLetivo is string && data.anoLetivo.size() >= 4 && data.anoLetivo.size() <= 16 &&
+          data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200 &&
+          data.indicators is list && data.indicators.size() <= 50 &&
+          data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+          data.serverCreatedAt is timestamp &&
+          data.serverUpdatedAt is timestamp &&
+          (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64)) &&
+          (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 150));
+      }
+
       allow get: if isVerifiedEmail() && isValidId(goalId) && (
         isAdmin() ||
         isApprovedProfessor()
       );
       allow list: if isVerifiedEmail() && (
-        isBootstrapAdmin() ||
-        ((isAdmin() || isApprovedProfessor()) && existing().schoolName is string && existing().schoolName.size() >= 1 && existing().schoolName == getUserData().schoolName)
+        isSuperAdminRole() ||
+        ((isAdmin() || isApprovedProfessor()) && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName())
       );
       allow create: if isVerifiedEmail() &&
         isValidId(goalId) &&
-        isValidPlatformGoal(incoming()) &&
-        incoming().id == goalId &&
-        incoming().ownerUid == request.auth.uid &&
-        incoming().serverCreatedAt == request.time &&
-        incoming().serverUpdatedAt == request.time &&
+        isValidPlatformGoal(request.resource.data) &&
+        request.resource.data.id == goalId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.serverCreatedAt == request.time &&
+        request.resource.data.serverUpdatedAt == request.time &&
         isAdmin();
       allow update: if isVerifiedEmail() &&
         isValidId(goalId) &&
-        isValidPlatformGoal(incoming()) &&
-        incoming().id == existing().id &&
-        ((!('ownerUid' in existing()) && isAdmin()) || incoming().ownerUid == existing().ownerUid) &&
-        ((!('serverCreatedAt' in existing()) && isAdmin()) || incoming().serverCreatedAt == existing().serverCreatedAt) &&
-        incoming().serverUpdatedAt == request.time &&
+        isValidPlatformGoal(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        ((!('ownerUid' in resource.data) && isAdmin()) || request.resource.data.ownerUid == resource.data.ownerUid) &&
+        ((!('serverCreatedAt' in resource.data) && isAdmin()) || request.resource.data.serverCreatedAt == resource.data.serverCreatedAt) &&
+        request.resource.data.serverUpdatedAt == request.time &&
         isAdmin();
       allow delete: if isAdmin() && isValidId(goalId);
+    }
+
+    match /studentPhotos/{studentId} {
+      function isValidStudentPhoto(data) {
+        return data.keys().hasAll(['id', 'studentId', 'schoolName', 'photoDataUrl', 'updatedAt', 'updatedByUid', 'updatedByName', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.keys().hasOnly(['id', 'studentId', 'schoolName', 'photoDataUrl', 'updatedAt', 'updatedByUid', 'updatedByName', 'ownerUid', 'serverCreatedAt', 'serverUpdatedAt']) &&
+          data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+          data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128 &&
+          data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200 &&
+          data.photoDataUrl is string && data.photoDataUrl.size() >= 30 && data.photoDataUrl.size() <= 90000 &&
+          (
+            data.photoDataUrl[0:23] == 'data:image/webp;base64,' ||
+            data.photoDataUrl[0:23] == 'data:image/jpeg;base64,' ||
+            data.photoDataUrl[0:22] == 'data:image/png;base64,'
+          ) &&
+          data.updatedAt is string && data.updatedAt.size() >= 4 && data.updatedAt.size() <= 64 &&
+          data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
+          data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 150 &&
+          data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+          data.serverCreatedAt is timestamp &&
+          data.serverUpdatedAt is timestamp;
+      }
+
+      allow get: if isVerifiedEmail() && isValidId(studentId) && (
+        isSuperAdminRole() ||
+        (isApprovedSchoolMember() && (
+          (resource != null && resource.data.schoolName == getUserSchoolName()) ||
+          (
+            exists(/databases/$(database)/documents/students/$(studentId)) &&
+            get(/databases/$(database)/documents/students/$(studentId)).data.schoolName == getUserSchoolName()
+          )
+        ))
+      );
+      allow list: if isVerifiedEmail() && (
+        isSuperAdminRole() ||
+        (isApprovedSchoolMember() && resource.data.schoolName is string && resource.data.schoolName.size() >= 1 && resource.data.schoolName == getUserSchoolName())
+      );
+      allow create: if isVerifiedEmail() &&
+        isValidId(studentId) &&
+        isValidStudentPhoto(request.resource.data) &&
+        request.resource.data.id == studentId &&
+        request.resource.data.studentId == studentId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.updatedByUid == request.auth.uid &&
+        request.resource.data.serverCreatedAt == request.time &&
+        request.resource.data.serverUpdatedAt == request.time &&
+        exists(/databases/$(database)/documents/students/$(studentId)) &&
+        (!('schoolName' in get(/databases/$(database)/documents/students/$(studentId)).data) ||
+          get(/databases/$(database)/documents/students/$(studentId)).data.schoolName == '' ||
+          get(/databases/$(database)/documents/students/$(studentId)).data.schoolName == request.resource.data.schoolName) && (
+          isSuperAdminRole() ||
+          (isApprovedSchoolMember() && request.resource.data.schoolName == getUserSchoolName())
+        );
+      allow update: if isVerifiedEmail() &&
+        isValidId(studentId) &&
+        isValidStudentPhoto(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.studentId == resource.data.studentId &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        request.resource.data.serverCreatedAt == resource.data.serverCreatedAt &&
+        request.resource.data.updatedByUid == request.auth.uid &&
+        request.resource.data.serverUpdatedAt == request.time && (
+          (
+            request.resource.data.schoolName == resource.data.schoolName &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['photoDataUrl', 'updatedAt', 'updatedByUid', 'updatedByName', 'serverUpdatedAt']) && (
+              isSuperAdminRole() ||
+              (isApprovedSchoolMember() && resource.data.schoolName == getUserSchoolName())
+            )
+          ) ||
+          (
+            exists(/databases/$(database)/documents/students/$(studentId)) &&
+            get(/databases/$(database)/documents/students/$(studentId)).data.schoolName == request.resource.data.schoolName &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['schoolName', 'photoDataUrl', 'updatedAt', 'updatedByUid', 'updatedByName', 'serverUpdatedAt']) && (
+              isSuperAdminRole() ||
+              (isApprovedSchoolMember() && request.resource.data.schoolName == getUserSchoolName())
+            )
+          )
+        );
+      allow delete: if isVerifiedEmail() && isValidId(studentId) && (
+        isSuperAdminRole() ||
+        (isApprovedSchoolMember() && resource.data.schoolName == getUserSchoolName())
+      );
     }
   }
 }

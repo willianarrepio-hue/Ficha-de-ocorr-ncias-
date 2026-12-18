@@ -14,6 +14,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { appAlert } from '../utils/appDialogs';
+import { isStudentActiveInTurma } from '../utils/sedCsvImporter';
 
 interface TransferStudentModalProps {
   student: Student;
@@ -32,7 +33,7 @@ export default function TransferStudentModal({
   teacher,
   availableTurmas
 }: TransferStudentModalProps) {
-  const isArchived = student.status === 'transferred_school' || student.status === 'archived';
+  const isArchived = !isStudentActiveInTurma(student);
 
   const [activeTab, setActiveTab] = useState<'remanejamento' | 'transferencia' | 'reativacao'>(
     isArchived ? 'reativacao' : 'remanejamento'
@@ -214,6 +215,7 @@ export default function TransferStudentModal({
     const updatedStudent: Student = {
       ...student,
       status: 'active',
+      sedSituation: 'Ativo',
       turma: reactivationTurma,
       archivedAt: undefined,
       archivedReason: undefined,
@@ -283,10 +285,18 @@ export default function TransferStudentModal({
               </button>
             </>
           ) : (
-            <div className="col-span-2 p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-xl text-xs text-amber-800 dark:text-amber-300 flex items-center justify-between">
-              <span className="font-semibold">Status Atual: Arquivado por Transferência</span>
+            <div className="col-span-2 p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-xl text-xs text-amber-800 dark:text-amber-300 flex items-center justify-between gap-2">
+              <span className="font-semibold">
+                {student.status === 'transferred_school'
+                  ? 'Status Atual: Arquivado por Transferência'
+                  : 'Status Atual: Arquivado / Fora da Turma Ativa'}
+              </span>
               <span className="text-[10px] bg-amber-200/60 dark:bg-amber-900/60 px-2 py-0.5 rounded font-mono">
-                Destino: {student.destinationSchool || 'Outra Unidade'}
+                {student.destinationSchool
+                  ? `Destino: ${student.destinationSchool}`
+                  : student.sedSituation
+                    ? `SED: ${student.sedSituation}`
+                    : 'Arquivo Permanente'}
               </span>
             </div>
           )}
